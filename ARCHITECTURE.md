@@ -76,7 +76,10 @@ project/
 
 现有核心表：
 
-- `chapters`：章节，包含 `notion_archived` 与 `student_visible` 两个独立状态。`notion_archived` 记录 Notion 来源生命周期，空 `notion_page_id` 记录也会按规范化标题参与同步对账；`student_visible` 只控制是否对所有学生开放。
+- v5 `courses`：课程配置表，记录课程 `slug`、名称、副标题、简介、该课程专属的 5 个 Notion 数据库 ID（章节库、原始页库、原始资料库、真题库、大纲库）、学科 `prompt_profile_json`、启停与排序状态。存量默认课程固定为 `id = 1`（`slug = 'cs-basics'`，《计算机应用基础》）。
+- v5 `course_student_access`：课程级学生授权表（PK = `course_id + student_id`），用于隔离不同课程的学生可见范围，防止只修读某门课的学生看到其他课程的 `student_visible = 1` 公开章节。
+- v5 `schema_migrations`：一次性数据迁移执行标记表，确保老库升级后回填逻辑幂等，重启服务不会覆写老师后续手动调整的授权状态。
+- `chapters`：章节，包含 `course_id`（外键指向 `courses(id)`，默认 `1`）、`notion_archived` 与 `student_visible` 两个独立状态。下级业务表（`raw_pages`、`outline_analyses`、`exam_questions`、`teaching_pages`、`chapter_images`、`chapter_student_access`、`question_attempts`）均通过 `chapter_id` 归属课程，不冗余存 `course_id`。`notion_archived` 记录 Notion 来源生命周期，空 `notion_page_id` 记录也会按规范化标题参与同步对账；`student_visible` 只控制是否对当前课程内已授权学生开放。
 - `chapter_student_access`：章节到学生的指定授权关系（PK = chapter_id + student_id），用于在未对所有学生开放时按学生粒度授权
 - `raw_pages`：Qwen 生成的 Markdown 原始页
 - `outline_analyses`：A 自动填充考点结果
@@ -137,10 +140,15 @@ project/
 
 主要 API 分组：
 
-- `POST /api/chapters`：老师新建章节；优先在 Notion 章节库创建来源页面，若 Notion 暂时不可用仍保存为 `notion_page_id` 为空的本地章节并返回 warning，后续可通过标题同步重新绑定。
-- `GET /api/chapters`：章节列表；老师可取得全部本地章节，老师端默认隐藏 `notion_archived = 1` 且可主动显示；学生只返回未归档且对自己可见的章节（`student_visible = 1` 或在 `chapter_student_access` 中有授权）
-- `GET /api/chapters/:id`：章节详情
-- `POST /api/teacher/sync-chapters-from-notion`：老师手动同步 Notion 章节列表到 SQLite；完整分页后排除回收站和已归档页面，并对账本地 Notion 来源章节及空 `notion_page_id` 的本地记录。空 ID 记录按规范化标题唯一匹配有效页面，匹配成功时补写来源元数据，匹配不到时设为 `notion_archived = 1`、关闭 `student_visible`；同名页面跳过绑定并返回歧义统计。失效页面保留指定学生授权和全部历史数据；恢复页面只清除归档状态并更新元数据，不自动重新开放给学生。接口返回新增、更新、归档、恢复、保留、标题绑定、跳过同名标题和跳过无效页面统计。部署前需确认空 ID 本地章节均应纳入 Notion 管理。
+- `GET /api/public/courses`：公开返回已启用课程列表（脱敏，不含 Notion DB ID）
+- `GET /api/courses`：登录用户读取课程列表；老师返回全部课程及统计、Notion 5 库 ID 与解析后 `profile`，学生只返回已启用且已授权给自己的脱敏课程
+- `POST /api/teacher/courses`：老师新建课程，支持 `preset: "csharp"` 一键应用《C#程序设计》学科配置，允许 Notion 5 库 ID 留空稍后补填
+- `PATCH /api/teacher/courses/:id`：老师更新课程名称、简介、Notion 5 库 ID、`prompt_profile_json`、启停与排序状态
+- `GET /api/teacher/courses/:id/student-access`、`POST /api/teacher/courses/:id/student-access/:studentId/grant|revoke`：老师按课程粒度管理已审批学生的选课授权
+- `POST /api/chapters`：老师新建章节，支持传入 `courseId`（默认 `1`）；按当前课程配置的 Notion 章节库创建来源页面，若该课程未配置 Notion 库或 Notion 暂时不可用仍保存为 `notion_page_id` 为空的本地章节并返回 warning，后续可通过标题同步重新绑定。
+- `GET /api/chapters`：章节列表，支持可选 `?courseId=` 过滤；老师可取得全部本地章节，老师端默认隐藏 `notion_archived = 1` 且可主动显示；学生须同时具备课程授权（课程启用且在 `course_student_access` 中）与章节可见性（未归档且 `student_visible = 1` 或在 `chapter_student_access` 中有授权）。
+- `GET /api/chapters/:id`：章节详情，同时返回所属课程脱敏摘要与 `courseProfile`。
+- `POST /api/teacher/sync-chapters-from-notion`：老师手动同步指定课程（`courseId`，默认 `1`）的 Notion 章节列表到 SQLite；对账、按标题绑定和失效归档严格限定在 `WHERE course_id = ?` 范围内，不影响其他课程章节。完整分页后排除回收站和已归档页面，并对账本地 Notion 来源章节及空 `notion_page_id` 的本地记录。空 ID 记录按规范化标题唯一匹配有效页面，匹配成功时补写来源元数据，匹配不到时设为 `notion_archived = 1`、关闭 `student_visible`；同名页面跳过绑定并返回歧义统计。失效页面保留指定学生授权和全部历史数据；恢复页面只清除归档状态并更新元数据，不自动重新开放给学生。接口返回新增、更新、归档、恢复、保留、标题绑定、跳过同名标题和跳过无效页面统计。部署前需确认空 ID 本地章节均应纳入 Notion 管理。
 - `POST /api/teacher/chapters/:id/sync-teaching-page-from-notion`：老师手动同步当前章节 Notion 页面正文到本地教学页缓存；v4 返回兼容 action 加 imageStats/warnings，缓存图片失败保留文字并警告。
 - `GET /api/chapters/:chapterId/images/:imageId`：登录及章节权限校验后读取本地图片版本，校验章节归属、私有路径；private/no-store/nosniff，不是任意 URL 代理。图片下载只允许公网 HTTPS，DNS 固定与逐跳复验、字节类型限制、单图 20 MiB/20 秒、全局并发最多 2、同步图片预算 90 秒。不改变 Agent 默认读取及导出行为。
 - `POST /api/teacher/chapters/:id/show-to-students`：老师将章节开放给所有学生

@@ -119,30 +119,42 @@ export function setCheckbox(props, dbProps, names, checked) {
   if (name) props[name] = { checkbox: Boolean(checked) };
 }
 
-export async function createChapter({ title, chapterNo, sectionNo }) {
+export async function createChapter({
+  title,
+  chapterNo,
+  sectionNo,
+  notionConfig = config.notion,
+}) {
   const client = requireNotion();
-  if (!config.notion.chapterDbId) throw new Error("CHAPTER_DATABASE_ID 未配置");
-  const dbProps = await getDbProps(config.notion.chapterDbId);
+  const chapterDbId = notionConfig?.chapterDbId || "";
+  if (!chapterDbId) throw new Error("CHAPTER_DATABASE_ID 未配置");
+  const dbProps = await getDbProps(chapterDbId);
   const props = {};
   setTitle(props, dbProps, "章节名称", title);
   setRichText(props, dbProps, ["章"], chapterNo || "");
   setRichText(props, dbProps, ["节"], sectionNo || "");
   setSelectLike(props, dbProps, ["状态"], "待生成");
-  setRelations(props, dbProps, ["关联大纲"], await findDefaultOutlinePageIds());
+  setRelations(
+    props,
+    dbProps,
+    ["关联大纲"],
+    await findDefaultOutlinePageIds(notionConfig),
+  );
   return client.pages.create({
-    parent: { database_id: config.notion.chapterDbId },
+    parent: { database_id: chapterDbId },
     properties: props,
   });
 }
 
-export async function queryChapterPages() {
-  if (!config.notion.chapterDbId) return [];
+export async function queryChapterPages(notionConfig = config.notion) {
+  const chapterDbId = notionConfig?.chapterDbId || "";
+  if (!chapterDbId) return [];
   const client = requireNotion();
   const pages = [];
   let cursor;
   do {
     const response = await client.databases.query({
-      database_id: config.notion.chapterDbId,
+      database_id: chapterDbId,
       start_cursor: cursor,
       page_size: 100,
     });
@@ -152,11 +164,12 @@ export async function queryChapterPages() {
   return pages;
 }
 
-export async function findDefaultOutlinePageIds() {
-  if (!config.notion.outlineDbId) return [];
+export async function findDefaultOutlinePageIds(notionConfig = config.notion) {
+  const outlineDbId = notionConfig?.outlineDbId || "";
+  if (!outlineDbId) return [];
   const client = requireNotion();
   const response = await client.databases.query({
-    database_id: config.notion.outlineDbId,
+    database_id: outlineDbId,
     page_size: 100,
   });
   const pages = response.results
@@ -247,32 +260,43 @@ export async function queryCheckboxTriggerPages(databaseId, checkboxNames) {
   return pages;
 }
 
-export async function createOriginalPage({ title, markdown, chapterPageId }) {
+export async function createOriginalPage({
+  title,
+  markdown,
+  chapterPageId,
+  notionConfig = config.notion,
+}) {
   const client = requireNotion();
-  if (!config.notion.originalPageDbId)
+  const originalPageDbId = notionConfig?.originalPageDbId || "";
+  if (!originalPageDbId)
     throw new Error("ORIGINAL_PAGE_DB_ID 未配置");
-  const dbProps = await getDbProps(config.notion.originalPageDbId);
+  const dbProps = await getDbProps(originalPageDbId);
   const props = {};
   setTitle(props, dbProps, "标题", title);
   setSelectLike(props, dbProps, ["类型"], "原始课件");
   setRelation(props, dbProps, ["对应章节"], chapterPageId);
   const page = await client.pages.create({
-    parent: { database_id: config.notion.originalPageDbId },
+    parent: { database_id: originalPageDbId },
     properties: props,
     children: mdToNotionBlocks(markdown).slice(0, 90),
   });
   return page;
 }
 
-export async function findOriginalPageByTitleAndChapter({ title, chapterPageId }) {
-  if (!config.notion.originalPageDbId || !title || !chapterPageId) return null;
+export async function findOriginalPageByTitleAndChapter({
+  title,
+  chapterPageId,
+  notionConfig = config.notion,
+}) {
+  const originalPageDbId = notionConfig?.originalPageDbId || "";
+  if (!originalPageDbId || !title || !chapterPageId) return null;
   const client = requireNotion();
-  const dbProps = await getDbProps(config.notion.originalPageDbId);
+  const dbProps = await getDbProps(originalPageDbId);
   const titleProp = findTitleProp(dbProps, "标题");
   const chapterProp = findPropByType(dbProps, ["对应章节", "章节"], "relation");
   if (!titleProp || !chapterProp) return null;
   const response = await client.databases.query({
-    database_id: config.notion.originalPageDbId,
+    database_id: originalPageDbId,
     page_size: 10,
     filter: {
       and: [
@@ -294,18 +318,20 @@ export async function createRawMaterialRecord({
   title,
   originalPageId,
   chapterPageId,
+  notionConfig = config.notion,
 }) {
   const client = requireNotion();
-  if (!config.notion.rawMaterialsDbId)
+  const rawMaterialsDbId = notionConfig?.rawMaterialsDbId || "";
+  if (!rawMaterialsDbId)
     throw new Error("RAW_MATERIALS_DATABASE_ID 未配置");
-  const dbProps = await getDbProps(config.notion.rawMaterialsDbId);
+  const dbProps = await getDbProps(rawMaterialsDbId);
   const props = {};
   setTitle(props, dbProps, "资料名称", title);
   setSelectLike(props, dbProps, ["类型"], "原始课件");
   setRelation(props, dbProps, ["讲义页面", "原始页面", "原始页"], originalPageId);
   setRelation(props, dbProps, ["对应章节", "章节"], chapterPageId);
   return client.pages.create({
-    parent: { database_id: config.notion.rawMaterialsDbId },
+    parent: { database_id: rawMaterialsDbId },
     properties: props,
   });
 }
@@ -339,11 +365,16 @@ export async function replacePageMarkdown(pageId, markdown) {
   return appendMarkdownToPage(pageId, markdown);
 }
 
-export async function createExamQuestion(chapterPageId, question) {
+export async function createExamQuestion(
+  chapterPageId,
+  question,
+  notionConfig = config.notion,
+) {
   const client = requireNotion();
-  if (!config.notion.examQuestionsDbId)
+  const examQuestionsDbId = notionConfig?.examQuestionsDbId || "";
+  if (!examQuestionsDbId)
     throw new Error("EXAM_QUESTIONS_DATABASE_ID 未配置");
-  const dbProps = await getDbProps(config.notion.examQuestionsDbId);
+  const dbProps = await getDbProps(examQuestionsDbId);
   const props = {};
   setTitle(props, dbProps, "题干", question.stem);
   setSelectLike(props, dbProps, "题型", question.type);
@@ -356,7 +387,7 @@ export async function createExamQuestion(chapterPageId, question) {
   setMultiSelect(props, dbProps, ["知识点标签", "知识点", "标签"], question.knowledgeTags);
   setRelation(props, dbProps, ["所属章节", "对应章节", "章节"], chapterPageId);
   return client.pages.create({
-    parent: { database_id: config.notion.examQuestionsDbId },
+    parent: { database_id: examQuestionsDbId },
     properties: props,
   });
 }
@@ -374,14 +405,18 @@ export async function linkExamQuestionToChapter(questionPageId, chapterPageId) {
   await client.pages.update({ page_id: questionPageId, properties: props });
 }
 
-export async function queryExamQuestionCandidates(limit = 100) {
-  if (!config.notion.examQuestionsDbId) return [];
+export async function queryExamQuestionCandidates(
+  limit = 100,
+  notionConfig = config.notion,
+) {
+  const examQuestionsDbId = notionConfig?.examQuestionsDbId || "";
+  if (!examQuestionsDbId) return [];
   const client = requireNotion();
   const candidates = [];
   let cursor;
   do {
     const response = await client.databases.query({
-      database_id: config.notion.examQuestionsDbId,
+      database_id: examQuestionsDbId,
       start_cursor: cursor,
       page_size: Math.min(100, limit - candidates.length),
     });

@@ -1,16 +1,24 @@
 import PptxGenJS from "pptxgenjs";
+import { buildCoursePresentation } from "./courses.js";
 import { htmlPage } from "./markdown.js";
+
+const pptPresentationMap = new WeakMap();
 
 export function buildMarkdownDownload(markdown) {
   return Buffer.from(markdown || "", "utf8");
 }
 
-export function buildHtmlDownload(title, markdown) {
-  return Buffer.from(htmlPage(title, markdown), "utf8");
+export function buildHtmlDownload(title, markdown, courseOptions = null) {
+  return Buffer.from(htmlPage(title, markdown, courseOptions), "utf8");
 }
 
-export async function buildPptx(title, markdown) {
+export async function buildPptx(title, markdown, courseOptions = null) {
+  const presentation = buildCoursePresentation(
+    courseOptions?.course || courseOptions || null,
+    courseOptions?.courseProfile || null,
+  );
   const pptx = new PptxGenJS();
+  pptPresentationMap.set(pptx, presentation);
   pptx.layout = "LAYOUT_WIDE";
   pptx.author = "教考智联 Web";
   pptx.subject = title;
@@ -23,7 +31,7 @@ export async function buildPptx(title, markdown) {
   };
 
   const sections = parsePptSections(markdown);
-  addPptCover(pptx, title);
+  addPptCover(pptx, title, presentation);
   addPptAgenda(pptx, sections, title);
   sections.forEach((section) => addPptSection(pptx, section));
 
@@ -84,7 +92,7 @@ function classifyPptSection(title, raw) {
   return "lesson";
 }
 
-function addPptCover(pptx, title) {
+function addPptCover(pptx, title, presentation = buildCoursePresentation()) {
   const slide = pptx.addSlide();
   slide.background = { color: PPT.brandDark };
   slide.addShape(pptx.ShapeType.rect, {
@@ -103,7 +111,7 @@ function addPptCover(pptx, title) {
     fill: { color: PPT.brand },
     line: { color: PPT.brand },
   });
-  slide.addText("专升本《计算机应用基础》", {
+  slide.addText(presentation.fullLabel, {
     x: 0.82,
     y: 1.25,
     w: 5.8,
@@ -207,8 +215,11 @@ function addPptSection(pptx, section) {
   return addLessonSlides(pptx, section);
 }
 
-function createPptBaseSlide(pptx, title, kicker = "计算机应用基础") {
+function createPptBaseSlide(pptx, title, kicker) {
+  const presentation = pptPresentationMap.get(pptx) || buildCoursePresentation();
+  const resolvedKicker = kicker || presentation.eyebrow;
   const slide = pptx.addSlide();
+  slide._coursePresentation = presentation;
   slide.background = { color: PPT.bg };
   slide.addShape(pptx.ShapeType.rect, {
     x: 0,
@@ -218,7 +229,7 @@ function createPptBaseSlide(pptx, title, kicker = "计算机应用基础") {
     fill: { color: PPT.bg },
     line: { color: PPT.bg },
   });
-  slide.addText(kicker, {
+  slide.addText(resolvedKicker, {
     x: PPT.marginX,
     y: 0.42,
     w: 5,
@@ -243,6 +254,7 @@ function createPptBaseSlide(pptx, title, kicker = "计算机应用基础") {
 }
 
 function addFooter(slide, section) {
+  const presentation = slide._coursePresentation || buildCoursePresentation();
   slide.addShape("line", {
     x: PPT.marginX,
     y: 7.05,
@@ -250,7 +262,7 @@ function addFooter(slide, section) {
     h: 0,
     line: { color: PPT.line, transparency: 25 },
   });
-  slide.addText("教考智联 · 专升本《计算机应用基础》", {
+  slide.addText(presentation.exportBrandTitle, {
     x: PPT.marginX,
     y: 7.16,
     w: 4.5,
@@ -740,7 +752,11 @@ function chunkArray(items, size) {
   return chunks.length ? chunks : [[]];
 }
 
-export function buildQuestionBankHtml(title, questions) {
+export function buildQuestionBankHtml(title, questions, courseOptions = null) {
+  const presentation = buildCoursePresentation(
+    courseOptions?.course || courseOptions || null,
+    courseOptions?.courseProfile || null,
+  );
   const typeOrder = ["单选题", "多选题", "判断题", "简答题", "操作题"];
   const typeLabels = {
     单选题: "一、单选",
@@ -985,7 +1001,7 @@ export function buildQuestionBankHtml(title, questions) {
 </head>
 <body>
   <header>
-    <div class="eyebrow">计算机应用基础</div>
+    <div class="eyebrow">${escapeHtml(presentation.eyebrow)}</div>
     <h1>${escapeHtml(title)} · 单章题库</h1>
     <div class="stats">
       <span>总题数 ${total}</span>
@@ -1000,7 +1016,7 @@ export function buildQuestionBankHtml(title, questions) {
     ${emptyBank}
     ${sections}
   </main>
-  <footer>由计算机应用基础 · 教与学工作台生成</footer>
+  <footer>${escapeHtml(presentation.exportFooter)}</footer>
   <script>
     (function () {
       var activeType = "全部";

@@ -21,7 +21,7 @@ export async function startImageFixture() {
     db.prepare('INSERT INTO sessions(user_id,token_hash,expires_at) VALUES(?,?,?)')
       .run(i + 1, createHash('sha256').update(`image-fixture-${i + 1}`).digest('hex'), new Date(Date.now() + 3600000).toISOString());
   }
-  db.exec("INSERT INTO chapters(id,title,student_visible) VALUES(1,'Excel 图片测试章节',0),(2,'另一章节',1); INSERT INTO chapter_student_access(chapter_id,student_id) VALUES(1,2);");
+  db.exec("INSERT INTO chapters(id,title,student_visible) VALUES(1,'Excel 图片测试章节',0),(2,'另一章节',1); INSERT OR IGNORE INTO course_student_access(course_id,student_id) VALUES(1,2); INSERT INTO chapter_student_access(chapter_id,student_id) VALUES(1,2);");
   const store = createImageStore(db, path.join(directory, 'chapter-images'));
   const image = store.save(1, { id: 'fixture-block', last_edited_time: 'v1' }, {
     bytes: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64'),

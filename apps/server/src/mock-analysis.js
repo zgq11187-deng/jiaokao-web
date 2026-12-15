@@ -1,8 +1,16 @@
 import { config } from "./config.js";
+import { buildCoursePresentation } from "./courses.js";
 
 const DEFAULT_POINT = "本节综合题";
 
-export async function generateMockExamAnalysis({ provider, chapters = [], results }) {
+export async function generateMockExamAnalysis({
+  provider,
+  chapters = [],
+  results,
+  course = null,
+  courseProfile = null,
+}) {
+  const presentation = buildCoursePresentation(course, courseProfile);
   const outlineContext = chapters.map((chapter) => ({
     chapterId: chapter.id,
     chapterTitle: chapter.title,
@@ -18,7 +26,13 @@ export async function generateMockExamAnalysis({ provider, chapters = [], result
   }
 
   try {
-    const ai = await requestAnalysis({ provider: selectedProvider, providerConfig, results, outlineContext });
+    const ai = await requestAnalysis({
+      provider: selectedProvider,
+      providerConfig,
+      results,
+      outlineContext,
+      courseLabel: presentation.fullLabel,
+    });
     const pointStats = buildPointStats(results, ai.pointMapping, outlineContext);
     const weakPoints = pointStats
       .filter((item) => item.accuracy < 85 && item.wrong > 0)
@@ -170,11 +184,17 @@ function buildStats(results, getNames) {
   return [...stats.values()];
 }
 
-async function requestAnalysis({ provider, providerConfig, results, outlineContext }) {
+async function requestAnalysis({
+  provider,
+  providerConfig,
+  results,
+  outlineContext,
+  courseLabel,
+}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), providerConfig.timeoutMs);
   const prompt = [
-    "请分析专升本《计算机应用基础》学生的一次模拟考试。",
+    `请分析${courseLabel || buildCoursePresentation().fullLabel}学生的一次模拟考试。`,
     "必须依据提供的章节新大纲考点、重点、难点进行归因，不得编造考点。",
     "只输出严格 JSON：summary 字符串，pointMapping 数组，weakPoints 字符串数组，suggestions 字符串数组，nextPractice 字符串数组。",
     "pointMapping 必须覆盖所有 questionId；每道题的 points 只能填写上下文中出现的考点名称，无法匹配时填写“本节综合题”。",

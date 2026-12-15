@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { config } from "./config.js";
+import { buildCoursePresentation } from "./courses.js";
 import { stripMarkdownFences } from "./markdown.js";
 
 const IMAGE_RE = /\.(png|jpe?g|webp|gif)$/i;
@@ -30,7 +31,14 @@ async function readPdfText(filePath) {
   return result?.text || "";
 }
 
-export async function generateRawMarkdownWithQwen({ filePaths, prompt, title }) {
+export async function generateRawMarkdownWithQwen({
+  filePaths,
+  prompt,
+  title,
+  course,
+  courseProfile,
+}) {
+  const presentation = buildCoursePresentation(course || null, courseProfile || null);
   if (!config.qwen.apiKey) throw new Error("QWEN_API_KEY 未配置");
   const inputPaths = filePaths.filter(Boolean);
   if (!inputPaths.length) throw new Error("未上传文件");
@@ -45,7 +53,7 @@ export async function generateRawMarkdownWithQwen({ filePaths, prompt, title }) 
 
   const basePrompt =
     prompt ||
-    `请将上传资料转写并整理为专升本《计算机应用基础》课程 Markdown 原始讲义。标题为：${title}。保留原始小节顺序、标题、表格和案例。直接输出 Markdown，不要解释。`;
+    `请将上传资料转写并整理为${presentation.fullLabel}课程 Markdown 原始讲义。标题为：${title}。保留原始小节顺序、标题、表格和案例。直接输出 Markdown，不要解释。`;
 
   let content;
   if (allImages) {
@@ -87,7 +95,7 @@ export async function generateRawMarkdownWithQwen({ filePaths, prompt, title }) 
           {
             role: "system",
             content:
-              "你是《计算机应用基础》课程原始讲义整理助手，只输出忠实、结构化的 Markdown。",
+              `你是${presentation.name}课程原始讲义整理助手，只输出忠实、结构化的 Markdown。`,
           },
           { role: "user", content },
         ],

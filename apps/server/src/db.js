@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { config, ensureRuntimeDirs } from "./config.js";
 import { migrateChapterImages } from "./chapter-images.js";
+import { migrateCourses } from "./courses.js";
 
 ensureRuntimeDirs();
 
@@ -153,6 +154,7 @@ migrateChapterNotionArchived();
 migrateExamQuestionArchived();
 migrateExamQuestionSourceKind();
 migrateChapterImages(db);
+migrateCourses(db, { notionDefaults: config.notion });
 
 function migrateChapterStudentVisible() {
   const columns = db.prepare(`PRAGMA table_info(chapters)`).all();

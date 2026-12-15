@@ -5,6 +5,14 @@ import cors from "cors";
 import mammoth from "mammoth";
 import { config, ensureRuntimeDirs } from "./config.js";
 import { all, db, get, logStep, run } from "./db.js";
+import {
+  DEFAULT_COURSE_ID,
+  getCourseById,
+  getCourseNotionConfig,
+  hasCourseAccess,
+  parseCourseProfile,
+} from "./courses.js";
+import { registerCourseRoutes, serializePublicCourse } from "./routes/courses.js";
 import { createImageStore, createImageSync, createChapterImageHandler } from "./chapter-images.js";
 import { generateRawMarkdownWithQwen } from "./qwen.js";
 import { runCodexJson } from "./codex.js";
@@ -85,6 +93,8 @@ app.get("/api/chapters/:chapterId/images/:imageId", requireAuthorized, createCha
   getChapter: (id) => get("SELECT * FROM chapters WHERE id = ?", [id]),
   canAccessChapter,
 }));
+
+registerCourseRoutes(app, { db, requireAuthorized, requireTeacher });
 
 app.get("/api/auth/me", (req, res) => {
   res.json({
@@ -205,7 +215,7 @@ app.post("/api/teacher/applications/:id/reject", requireTeacher, (req, res) => {
 
 app.post("/api/teacher/students", requireTeacher, (req, res) => {
   try {
-    const { name, phone, password, classNote } = req.body || {};
+    const { name, phone, password, classNote, courseIds } = req.body || {};
     validateNamePhonePassword({ name, phone, password });
     const normalizedPhone = normalizePhone(phone);
     if (get(`SELECT id FROM users WHERE phone = ?`, [normalizedPhone])) {
@@ -217,6 +227,7 @@ app.post("/api/teacher/students", requireTeacher, (req, res) => {
       [name.trim(), normalizedPhone, hashPassword(password), classNote || ""],
     );
     const user = get(`SELECT * FROM users WHERE id = ?`, [result.lastInsertRowid]);
+    grantCourseIdsToStudent(user.id, courseIds, req.user.id);
     res.json({ ok: true, user: publicUser(user) });
   } catch (error) {
     res.status(400).json({ error: error.message });
@@ -299,11 +310,12 @@ app.delete("/api/teacher/students/:id", requireTeacher, (req, res) => {
   }
 });
 
-app.post("/api/teacher/sync-chapters-from-notion", requireTeacher, async (_req, res) => {
+app.post("/api/teacher/sync-chapters-from-notion", requireTeacher, async (req, res) => {
   try {
-    const syncResult = await syncChaptersFromNotion();
-    const chapters = listChaptersForUser({ role: "teacher" });
-    res.json({ ok: true, chapters, syncResult });
+    const courseId = parseOptionalCourseId(req.body?.courseId ?? req.query?.courseId) || DEFAULT_COURSE_ID;
+    const syncResult = await syncChaptersFromNotion(courseId);
+    const chapters = listChaptersForUser({ role: "teacher" }, courseId);
+    res.json({ ok: true, courseId, chapters, syncResult });
   } catch (error) {
     res.status(500).json({ error: `Notion 章节库同步失败：${error.message}` });
   }
@@ -370,16 +382,44 @@ app.patch("/api/teacher/chapters/:id/order", requireTeacher, (req, res) => {
   res.json({ ok: true });
 });
 
-app.get("/api/public/trial-chapter", (_req, res) => {
+app.get("/api/public/trial-chapter", (req, res) => {
   try {
-    const chapter = get(
-      `SELECT id, title, chapter_no, section_no, status, student_visible, notion_archived, created_at, updated_at
-       FROM chapters
-       WHERE id = ? AND COALESCE(notion_archived, 0) = 0`,
-      [PUBLIC_TRIAL_CHAPTER_ID],
-    );
+    const requestedCourseId = parseOptionalCourseId(req.query?.courseId);
+    let chapter = null;
+    if (requestedCourseId) {
+      const course = getCourseById(db, requestedCourseId);
+      if (!course || Number(course.is_active) !== 1) {
+        return res.status(404).json({ error: "公开试用课程不存在或未启用" });
+      }
+      if (requestedCourseId === DEFAULT_COURSE_ID) {
+        chapter = get(
+          `SELECT id, course_id, title, chapter_no, section_no, status, student_visible, notion_archived, created_at, updated_at
+           FROM chapters
+           WHERE id = ? AND course_id = ? AND COALESCE(notion_archived, 0) = 0`,
+          [PUBLIC_TRIAL_CHAPTER_ID, requestedCourseId],
+        );
+      }
+      if (!chapter) {
+        chapter = get(
+          `SELECT id, course_id, title, chapter_no, section_no, status, student_visible, notion_archived, created_at, updated_at
+           FROM chapters
+           WHERE course_id = ? AND COALESCE(notion_archived, 0) = 0 AND student_visible = 1
+           ORDER BY id ASC
+           LIMIT 1`,
+          [requestedCourseId],
+        );
+      }
+    } else {
+      chapter = get(
+        `SELECT id, course_id, title, chapter_no, section_no, status, student_visible, notion_archived, created_at, updated_at
+         FROM chapters
+         WHERE id = ? AND COALESCE(notion_archived, 0) = 0`,
+        [PUBLIC_TRIAL_CHAPTER_ID],
+      );
+    }
     if (!chapter) return res.status(404).json({ error: "公开试用章节不存在" });
 
+    const { course } = resolveCourseForChapter(chapter);
     const teachingPage = get(
       `SELECT id, chapter_id, markdown, created_at
        FROM teaching_pages
@@ -392,42 +432,65 @@ app.get("/api/public/trial-chapter", (_req, res) => {
     const questions = listPracticeQuestions(chapter.id);
     res.json({
       ok: true,
+      course: serializePublicCourse(course),
       chapter,
       teachingPage: teachingPage || null,
       questions,
       questionGroups: groupQuestionsBySourceAndType(questions),
     });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(error.statusCode || 500).json({ error: error.message });
   }
 });
 
 app.get("/api/chapters", requireAuthorized, async (req, res) => {
-  const chapters = listChaptersForUser(req.user);
-  res.json({ ok: true, chapters, syncWarning: "" });
+  try {
+    const courseId = parseOptionalCourseId(req.query?.courseId);
+    if (courseId) {
+      const course = mustCourse(courseId);
+      if (req.user.role !== "teacher") {
+        if (Number(course.is_active) !== 1 || !hasCourseAccess(db, course.id, req.user)) {
+          return res.status(403).json({ error: "当前账号暂未获得该课程的访问权限" });
+        }
+      }
+    }
+    const chapters = listChaptersForUser(req.user, courseId);
+    return res.json({ ok: true, courseId: courseId || null, chapters, syncWarning: "" });
+  } catch (error) {
+    return res.status(error.statusCode || 400).json({ error: error.message });
+  }
 });
 
 app.post("/api/chapters", requireTeacher, async (req, res) => {
   try {
     const { title, chapterNo, sectionNo } = req.body || {};
     if (!title?.trim()) return res.status(400).json({ error: "章节标题不能为空" });
+    const courseId = parseOptionalCourseId(req.body?.courseId) || DEFAULT_COURSE_ID;
+    const course = mustCourse(courseId);
+    const courseNotion = getCourseNotionConfig(course, config.notion);
     let notionPage = null;
     let notionWarning = "";
-    if (notion && config.notion.chapterDbId) {
+    if (notion && courseNotion.chapterDbId) {
       try {
-        notionPage = await createChapter({ title, chapterNo, sectionNo });
+        notionPage = await createChapter({
+          title,
+          chapterNo,
+          sectionNo,
+          notionConfig: courseNotion,
+        });
       } catch (error) {
         // Notion 暂时不可用时仍保留本地手动章节，避免外部服务故障阻断老师备课。
         notionWarning = "Notion 章节页暂时创建失败，已先保存为本地章节；请检查 Notion 权限或网络，后续同步可按标题重新绑定。";
         console.error(`[chapters] create Notion page failed for ${title.trim()}:`, error);
       }
     } else {
-      notionWarning = "Notion 未配置或章节数据库不可用，已先保存为本地章节；后续同步可按标题重新绑定。";
+      notionWarning = "当前课程的 Notion 章节数据库未配置，已先保存为本地章节；后续配置并同步可按标题重新绑定。";
     }
     const result = run(
-      `INSERT INTO chapters (title, chapter_no, section_no, notion_page_id, notion_url)
-       VALUES (?, ?, ?, ?, ?)`,
+      `INSERT INTO chapters (course_id, title, chapter_no, section_no, notion_page_id, notion_url)
+       VALUES (?, ?, ?, ?, ?, ?)`,
       [
+        course.id,
         title.trim(),
         chapterNo || "",
         sectionNo || "",
@@ -440,7 +503,7 @@ app.post("/api/chapters", requireTeacher, async (req, res) => {
     ]);
     res.json({ ok: true, chapter, warning: notionWarning });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(error.statusCode || 500).json({ error: error.message });
   }
 });
 
@@ -450,9 +513,12 @@ app.get("/api/chapters/:id", requireAuthorized, (req, res) => {
   if (!canAccessChapter(req.user, chapter)) {
     return res.status(403).json({ error: "该章节暂未对学生开放" });
   }
+  const { course, courseProfile } = resolveCourseForChapter(chapter);
   const questions = req.user.role === "teacher" ? listTeacherChapterQuestions(chapter.id) : listPracticeQuestions(chapter.id);
   res.json({
     ok: true,
+    course: serializePublicCourse(course),
+    courseProfile,
     chapter,
     rawPages: all(`SELECT * FROM raw_pages WHERE chapter_id = ? ORDER BY id DESC`, [chapter.id]),
     outlines: all(`SELECT * FROM outline_analyses WHERE chapter_id = ? ORDER BY id DESC`, [chapter.id]),
@@ -467,49 +533,60 @@ app.get("/api/chapters/:id", requireAuthorized, (req, res) => {
 });
 
 app.get("/api/student/summary", requireAuthorized, (req, res) => {
-  const visibility = chapterVisibleSql(req.user);
-  const visibleOnly = visibility.sql === "1=1" ? "" : ` AND ${visibility.sql}`;
-  const totalAttempts = get(
-    `SELECT COUNT(*) AS count
-     FROM question_attempts
-     JOIN chapters ON chapters.id = question_attempts.chapter_id
-     WHERE question_attempts.user_id = ?${visibleOnly}`,
-    [req.user.id, ...visibility.params],
-  )?.count || 0;
-  const wrongAttempts = get(
-    `SELECT COUNT(*) AS count
-     FROM question_attempts
-     JOIN chapters ON chapters.id = question_attempts.chapter_id
-     WHERE question_attempts.user_id = ? AND is_correct = 0${visibleOnly}`,
-    [req.user.id, ...visibility.params],
-  )?.count || 0;
-  const practicedChapters = get(
-    `SELECT COUNT(DISTINCT question_attempts.chapter_id) AS count
-     FROM question_attempts
-     JOIN chapters ON chapters.id = question_attempts.chapter_id
-     WHERE question_attempts.user_id = ?${visibleOnly}`,
-    [req.user.id, ...visibility.params],
-  )?.count || 0;
-  const latestAttempts = all(
-    `SELECT question_attempts.*, exam_questions.stem, exam_questions.type, chapters.title AS chapter_title
-     FROM question_attempts
-     JOIN exam_questions ON exam_questions.id = question_attempts.question_id
-     JOIN chapters ON chapters.id = question_attempts.chapter_id
-     WHERE question_attempts.user_id = ?${visibleOnly}
-     ORDER BY question_attempts.created_at DESC, question_attempts.id DESC
-     LIMIT 8`,
-    [req.user.id, ...visibility.params],
-  );
-  res.json({
-    ok: true,
-    summary: {
-      totalAttempts,
-      wrongAttempts,
-      practicedChapters,
-      accuracy: totalAttempts ? Math.round(((totalAttempts - wrongAttempts) / totalAttempts) * 100) : 0,
-    },
-    latestAttempts,
-  });
+  try {
+    const courseId = parseOptionalCourseId(req.query?.courseId);
+    if (courseId && req.user.role !== "teacher") {
+      const course = mustCourse(courseId);
+      if (Number(course.is_active) !== 1 || !hasCourseAccess(db, course.id, req.user)) {
+        return res.status(403).json({ error: "当前账号暂未获得该课程的访问权限" });
+      }
+    }
+    const visibility = chapterVisibleSql(req.user, courseId);
+    const visibleOnly = visibility.sql === "1=1" ? "" : ` AND ${visibility.sql}`;
+    const totalAttempts = get(
+      `SELECT COUNT(*) AS count
+       FROM question_attempts
+       JOIN chapters ON chapters.id = question_attempts.chapter_id
+       WHERE question_attempts.user_id = ?${visibleOnly}`,
+      [req.user.id, ...visibility.params],
+    )?.count || 0;
+    const wrongAttempts = get(
+      `SELECT COUNT(*) AS count
+       FROM question_attempts
+       JOIN chapters ON chapters.id = question_attempts.chapter_id
+       WHERE question_attempts.user_id = ? AND is_correct = 0${visibleOnly}`,
+      [req.user.id, ...visibility.params],
+    )?.count || 0;
+    const practicedChapters = get(
+      `SELECT COUNT(DISTINCT question_attempts.chapter_id) AS count
+       FROM question_attempts
+       JOIN chapters ON chapters.id = question_attempts.chapter_id
+       WHERE question_attempts.user_id = ?${visibleOnly}`,
+      [req.user.id, ...visibility.params],
+    )?.count || 0;
+    const latestAttempts = all(
+      `SELECT question_attempts.*, exam_questions.stem, exam_questions.type, chapters.title AS chapter_title, chapters.course_id
+       FROM question_attempts
+       JOIN exam_questions ON exam_questions.id = question_attempts.question_id
+       JOIN chapters ON chapters.id = question_attempts.chapter_id
+       WHERE question_attempts.user_id = ?${visibleOnly}
+       ORDER BY question_attempts.created_at DESC, question_attempts.id DESC
+       LIMIT 8`,
+      [req.user.id, ...visibility.params],
+    );
+    return res.json({
+      ok: true,
+      summary: {
+        totalAttempts,
+        wrongAttempts,
+        practicedChapters,
+        accuracy: totalAttempts ? Math.round(((totalAttempts - wrongAttempts) / totalAttempts) * 100) : 0,
+      },
+      latestAttempts,
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 400).json({ error: error.message });
+  }
 });
 
 app.post("/api/questions/:id/attempt", requireAuthorized, (req, res) => {
@@ -544,77 +621,100 @@ app.post("/api/questions/:id/attempt", requireAuthorized, (req, res) => {
 });
 
 app.get("/api/student/wrong-questions", requireAuthorized, (req, res) => {
-  const chapterId = Number(req.query.chapterId || 0);
-  if (chapterId && !canAccessChapter(req.user, mustChapter(chapterId))) {
-    return res.status(403).json({ error: "该章节暂未对学生开放" });
+  try {
+    const chapterId = Number(req.query.chapterId || 0);
+    const courseId = parseOptionalCourseId(req.query?.courseId);
+    if (courseId && req.user.role !== "teacher") {
+      const course = mustCourse(courseId);
+      if (Number(course.is_active) !== 1 || !hasCourseAccess(db, course.id, req.user)) {
+        return res.status(403).json({ error: "当前账号暂未获得该课程的访问权限" });
+      }
+    }
+    if (chapterId && !canAccessChapter(req.user, mustChapter(chapterId))) {
+      return res.status(403).json({ error: "该章节暂未对学生开放" });
+    }
+    const params = [req.user.id];
+    const chapterFilter = chapterId ? "AND question_attempts.chapter_id = ?" : "";
+    if (chapterId) params.push(chapterId);
+    const visibility = chapterVisibleSql(req.user, courseId);
+    const wrongQuestions = all(
+      `SELECT
+         exam_questions.*,
+         chapters.title AS chapter_title,
+         chapters.course_id AS course_id,
+         question_attempts.selected_answer AS last_selected_answer,
+         question_attempts.created_at AS last_wrong_at,
+         latest.wrong_count AS wrong_count
+       FROM (
+         SELECT question_id, MAX(id) AS latest_attempt_id, COUNT(*) AS wrong_count
+         FROM question_attempts
+         WHERE user_id = ? AND is_correct = 0 ${chapterFilter}
+         GROUP BY question_id
+       ) latest
+       JOIN question_attempts ON question_attempts.id = latest.latest_attempt_id
+       JOIN exam_questions ON exam_questions.id = latest.question_id
+       JOIN chapters ON chapters.id = exam_questions.chapter_id
+       WHERE ${visibility.sql}
+       ORDER BY latest.latest_attempt_id DESC
+       LIMIT 80`,
+      [...params, ...visibility.params],
+    );
+    return res.json({ ok: true, wrongQuestions });
+  } catch (error) {
+    return res.status(error.statusCode || 400).json({ error: error.message });
   }
-  const params = [req.user.id];
-  const chapterFilter = chapterId ? "AND question_attempts.chapter_id = ?" : "";
-  if (chapterId) params.push(chapterId);
-  const visibility = chapterVisibleSql(req.user);
-  const wrongQuestions = all(
-    `SELECT
-       exam_questions.*,
-       chapters.title AS chapter_title,
-       question_attempts.selected_answer AS last_selected_answer,
-       question_attempts.created_at AS last_wrong_at,
-       latest.wrong_count AS wrong_count
-     FROM (
-       SELECT question_id, MAX(id) AS latest_attempt_id, COUNT(*) AS wrong_count
-       FROM question_attempts
-       WHERE user_id = ? AND is_correct = 0 ${chapterFilter}
-       GROUP BY question_id
-     ) latest
-     JOIN question_attempts ON question_attempts.id = latest.latest_attempt_id
-     JOIN exam_questions ON exam_questions.id = latest.question_id
-     JOIN chapters ON chapters.id = exam_questions.chapter_id
-     WHERE ${visibility.sql}
-     ORDER BY latest.latest_attempt_id DESC
-     LIMIT 80`,
-    [...params, ...visibility.params],
-  );
-  res.json({ ok: true, wrongQuestions });
 });
 
 app.get("/api/mock-exam/questions", requireAuthorized, (req, res) => {
-  const limit = clampInt(req.query.limit, 6, 30, 12);
-  const chapterId = Number(req.query.chapterId || 0);
-  if (chapterId && !canAccessChapter(req.user, mustChapter(chapterId))) {
-    return res.status(403).json({ error: "该章节暂未对学生开放" });
+  try {
+    const limit = clampInt(req.query.limit, 6, 30, 12);
+    const chapterId = Number(req.query.chapterId || 0);
+    const courseId = parseOptionalCourseId(req.query?.courseId);
+    if (courseId && req.user.role !== "teacher") {
+      const course = mustCourse(courseId);
+      if (Number(course.is_active) !== 1 || !hasCourseAccess(db, course.id, req.user)) {
+        return res.status(403).json({ error: "当前账号暂未获得该课程的访问权限" });
+      }
+    }
+    if (chapterId && !canAccessChapter(req.user, mustChapter(chapterId))) {
+      return res.status(403).json({ error: "该章节暂未对学生开放" });
+    }
+    const params = [];
+    const filters = [];
+    if (chapterId) filters.push("exam_questions.chapter_id = ?");
+    if (chapterId) params.push(chapterId);
+    const visibility = chapterVisibleSql(req.user, courseId);
+    if (visibility.sql !== "1=1") {
+      filters.push(visibility.sql);
+      params.push(...visibility.params);
+    }
+    filters.push("COALESCE(exam_questions.is_archived, 0) = 0");
+    filters.push(`(exam_questions.source IS NULL OR exam_questions.source NOT LIKE '%（重复保留）%')`);
+    const chapterFilter = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
+    params.push(limit);
+    const questions = all(
+      `SELECT exam_questions.*, chapters.title AS chapter_title, chapters.course_id AS course_id
+       FROM exam_questions
+       JOIN chapters ON chapters.id = exam_questions.chapter_id
+       ${chapterFilter}
+       ORDER BY
+         CASE exam_questions.type
+           WHEN '单选题' THEN 1
+           WHEN '多选题' THEN 2
+           WHEN '判断题' THEN 3
+           WHEN '简答题' THEN 4
+           WHEN '操作题' THEN 5
+           ELSE 9
+         END,
+         exam_questions.year DESC,
+         exam_questions.id DESC
+       LIMIT ?`,
+      params,
+    );
+    return res.json({ ok: true, questions });
+  } catch (error) {
+    return res.status(error.statusCode || 400).json({ error: error.message });
   }
-  const params = [];
-  const filters = [];
-  if (chapterId) filters.push("exam_questions.chapter_id = ?");
-  if (chapterId) params.push(chapterId);
-  const visibility = chapterVisibleSql(req.user);
-  if (visibility.sql !== "1=1") {
-    filters.push(visibility.sql);
-    params.push(...visibility.params);
-  }
-  filters.push("COALESCE(exam_questions.is_archived, 0) = 0");
-  filters.push(`(exam_questions.source IS NULL OR exam_questions.source NOT LIKE '%（重复保留）%')`);
-  const chapterFilter = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
-  params.push(limit);
-  const questions = all(
-    `SELECT exam_questions.*, chapters.title AS chapter_title
-     FROM exam_questions
-     JOIN chapters ON chapters.id = exam_questions.chapter_id
-     ${chapterFilter}
-     ORDER BY
-       CASE exam_questions.type
-         WHEN '单选题' THEN 1
-         WHEN '多选题' THEN 2
-         WHEN '判断题' THEN 3
-         WHEN '简答题' THEN 4
-         WHEN '操作题' THEN 5
-         ELSE 9
-       END,
-       exam_questions.year DESC,
-       exam_questions.id DESC
-     LIMIT ?`,
-    params,
-  );
-  res.json({ ok: true, questions });
 });
 
 app.post("/api/mock-exam/submit", requireAuthorized, async (req, res) => {
@@ -669,10 +769,14 @@ app.post("/api/mock-exam/submit", requireAuthorized, async (req, res) => {
         [chapterId],
       ) || null,
     }));
+    const firstChapter = chapterIds.length ? get(`SELECT * FROM chapters WHERE id = ?`, [chapterIds[0]]) : null;
+    const { course: mockCourse, courseProfile: mockCourseProfile } = resolveCourseForChapter(firstChapter);
     const analysis = await generateMockExamAnalysis({
       provider: config.mockAnalysis.provider,
       chapters: analysisChapters,
       results,
+      course: mockCourse,
+      courseProfile: mockCourseProfile,
     });
     res.json({
       ok: true,
@@ -701,6 +805,7 @@ app.post(
   async (req, res) => {
     try {
       const chapter = mustChapter(req.params.id);
+      const { course, courseProfile, notionConfig: courseNotion } = resolveCourseForChapter(chapter);
       const files = req.files || [];
       if (!files.length) return res.status(400).json({ error: "请上传文件" });
       const title = normalizeRawPageTitle(req.body.title || chapter.title, chapter.title);
@@ -710,6 +815,8 @@ app.post(
         filePaths: files.map((file) => file.path),
         prompt: req.body.prompt,
         title,
+        course,
+        courseProfile,
       });
       let notionPage = null;
       let createdMarkdown = qwen.markdown;
@@ -741,6 +848,7 @@ app.post(
           const existingNotionPage = await findOriginalPageByTitleAndChapter({
             title,
             chapterPageId: chapter.notion_page_id,
+            notionConfig: courseNotion,
           });
           if (existingNotionPage) {
             targetRawPage = get(
@@ -762,6 +870,7 @@ app.post(
           const existingLegacyNotionPage = await findOriginalPageByTitleAndChapter({
             title: legacyTitle,
             chapterPageId: chapter.notion_page_id,
+            notionConfig: courseNotion,
           });
           if (existingLegacyNotionPage) {
             legacyRawPage = get(
@@ -817,6 +926,7 @@ app.post(
             title,
             markdown: createdMarkdown,
             chapterPageId: chapter.notion_page_id,
+            notionConfig: courseNotion,
           });
         }
       }
@@ -935,10 +1045,11 @@ async function createLecturePage(req, res) {
       });
     }
     if (!notion) throw new Error("NOTION_TOKEN 未配置");
-    if (!config.notion.originalPageDbId) {
+    const { notionConfig: courseNotion } = resolveCourseForChapter(chapter);
+    if (!courseNotion.originalPageDbId) {
       throw new Error("ORIGINAL_PAGE_DB_ID 未配置");
     }
-    if (!config.notion.rawMaterialsDbId) {
+    if (!courseNotion.rawMaterialsDbId) {
       throw new Error("RAW_MATERIALS_DATABASE_ID 未配置");
     }
 
@@ -953,11 +1064,13 @@ async function createLecturePage(req, res) {
       title,
       markdown: RAW_PAGE_PLACEHOLDER,
       chapterPageId: chapter.notion_page_id,
+      notionConfig: courseNotion,
     });
     const rawMaterial = await createRawMaterialRecord({
       title,
       originalPageId: originalPage.id,
       chapterPageId: chapter.notion_page_id,
+      notionConfig: courseNotion,
     });
     const saved = run(
       `INSERT INTO raw_pages
@@ -1272,12 +1385,13 @@ app.post("/api/chapters/:id/deepseek-generate-all", requireTeacher, async (req, 
   }
 });
 
-app.post("/api/notion-agent/scan-triggers", requireTeacher, async (_req, res) => {
+app.post("/api/notion-agent/scan-triggers", requireTeacher, async (req, res) => {
   try {
-    const result = await scanNotionAgentTriggers();
-    res.json({ ok: true, ...result });
+    const courseId = parseOptionalCourseId(req.body?.courseId ?? req.query?.courseId) || DEFAULT_COURSE_ID;
+    const result = await scanNotionAgentTriggers(courseId);
+    res.json({ ok: true, courseId, ...result });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(error.statusCode || 500).json({ error: error.message });
   }
 });
 
@@ -1452,8 +1566,9 @@ async function runImportExamAgent(chapter, options = {}) {
           notionPage = { id: existingCandidate.pageId, url: existingCandidate.url || null };
         }
       } else if (chapter.notion_page_id && notion) {
+        const { notionConfig: courseNotion } = resolveCourseForChapter(chapter);
         await safeNotionStep(notionWarnings, "新建 Notion 真题", async () => {
-          notionPage = await createExamQuestion(chapter.notion_page_id, question);
+          notionPage = await createExamQuestion(chapter.notion_page_id, question, courseNotion);
         });
       }
       run(
@@ -1678,6 +1793,8 @@ function buildDeepSeekExamSelectionContext(context) {
       knowledgeTags: candidate.knowledgeTags || [],
     }));
   return {
+    course: context.course || null,
+    courseProfile: context.courseProfile || null,
     chapter: {
       id: context.chapter?.id,
       title: context.chapter?.title,
@@ -2984,19 +3101,11 @@ function normalizeOperationAnalysis(details) {
 
 function deriveTeachingQuestionTags(stem, chapter) {
   const text = `${chapter.title || ""} ${stem || ""}`;
-  const candidates = [
-    "图片",
-    "文字环绕",
-    "形状",
-    "艺术字",
-    "文本框",
-    "公式",
-    "SmartArt",
-    "图表",
-    "对象组合",
-    "叠放次序",
-    "Word 2016",
-  ];
+  const { courseProfile } = resolveCourseForChapter(chapter);
+  const candidates =
+    Array.isArray(courseProfile?.tagKeywords) && courseProfile.tagKeywords.length
+      ? courseProfile.tagKeywords
+      : [];
   return candidates.filter((tag) => text.includes(tag)).slice(0, 4);
 }
 
@@ -3660,20 +3769,22 @@ function isMarkdownTableSeparator(line) {
   return /^\|[\s:|-]+\|$/.test(line);
 }
 
-async function scanNotionAgentTriggers() {
+async function scanNotionAgentTriggers(courseId = DEFAULT_COURSE_ID) {
   requireNotion();
-  if (!config.notion.chapterDbId) throw new Error("CHAPTER_DATABASE_ID 未配置");
-  if (!config.notion.rawMaterialsDbId) throw new Error("RAW_MATERIALS_DATABASE_ID 未配置");
+  const course = mustCourse(courseId);
+  const courseNotion = getCourseNotionConfig(course, config.notion);
+  if (!courseNotion.chapterDbId) throw new Error("当前课程未配置 CHAPTER_DATABASE_ID");
+  if (!courseNotion.rawMaterialsDbId) throw new Error("当前课程未配置 RAW_MATERIALS_DATABASE_ID");
   const tasks = [];
-  const outlinePages = await queryCheckboxTriggerPages(config.notion.chapterDbId, [
+  const outlinePages = await queryCheckboxTriggerPages(courseNotion.chapterDbId, [
     "自动填充考点",
   ]);
   for (const page of outlinePages) tasks.push({ type: "A", page });
-  const generatePages = await queryCheckboxTriggerPages(config.notion.chapterDbId, [
+  const generatePages = await queryCheckboxTriggerPages(courseNotion.chapterDbId, [
     "生成课件",
   ]);
   for (const page of generatePages) tasks.push({ type: "ABC", page });
-  const rawPages = await queryCheckboxTriggerPages(config.notion.rawMaterialsDbId, ["入库"]);
+  const rawPages = await queryCheckboxTriggerPages(courseNotion.rawMaterialsDbId, ["入库"]);
   for (const page of rawPages) {
     if (propValue(page, "类型") === "原始课件") tasks.push({ type: "B", page });
   }
@@ -3683,21 +3794,21 @@ async function scanNotionAgentTriggers() {
     const label = `${task.type}:${getTitle(task.page, task.page.id)}`;
     try {
       if (task.type === "A") {
-        const chapter = ensureLocalChapterFromNotionPage(task.page);
+        const chapter = ensureLocalChapterFromNotionPage(task.page, course.id);
         const result = await runFillOutlineAgent(chapter, {
           clearTrigger: true,
           commentPageId: task.page.id,
         });
         results.push({ label, type: task.type, status: "success", result });
       } else if (task.type === "B") {
-        const chapter = await chapterFromRawMaterialPage(task.page);
+        const chapter = await chapterFromRawMaterialPage(task.page, course.id);
         const result = await runImportExamAgent(chapter, {
           clearTriggerPageId: task.page.id,
           commentPageId: task.page.id,
         });
         results.push({ label, type: task.type, status: "success", result });
       } else {
-        const chapter = ensureLocalChapterFromNotionPage(task.page);
+        const chapter = ensureLocalChapterFromNotionPage(task.page, course.id);
         const outline = await runFillOutlineAgent(chapter, {
           clearTrigger: true,
           commentPageId: task.page.id,
@@ -3742,20 +3853,22 @@ app.get("/api/chapters/:id/export/:kind", requireAuthorized, async (req, res) =>
     );
     const markdown = latest?.markdown || "";
     if (!markdown) return res.status(400).json({ error: "还没有可导出的教学页" });
+    const { course, courseProfile } = resolveCourseForChapter(chapter);
+    const courseExportOptions = { course, courseProfile };
     const kind = req.params.kind;
     if (kind === "markdown") {
       sendDownload(res, buildMarkdownDownload(markdown), `${chapter.title}.md`, "text/markdown; charset=utf-8");
     } else if (kind === "site") {
-      sendDownload(res, buildHtmlDownload(chapter.title, markdown), `${chapter.title}.html`, "text/html; charset=utf-8");
+      sendDownload(res, buildHtmlDownload(chapter.title, markdown, courseExportOptions), `${chapter.title}.html`, "text/html; charset=utf-8");
     } else if (kind === "question-bank") {
       let questions = listPracticeQuestions(chapter.id);
       if (!questions.length && req.user.role === "teacher") {
         await safeImportTeachingQuestions(chapter);
         questions = listPracticeQuestions(chapter.id);
       }
-      sendDownload(res, buildQuestionBankHtml(chapter.title, questions), `${chapter.title}-题库.html`, "text/html; charset=utf-8");
+      sendDownload(res, buildQuestionBankHtml(chapter.title, questions, courseExportOptions), `${chapter.title}-题库.html`, "text/html; charset=utf-8");
     } else if (kind === "ppt") {
-      const buffer = await buildPptx(chapter.title, markdown);
+      const buffer = await buildPptx(chapter.title, markdown, courseExportOptions);
       sendDownload(res, buffer, `${chapter.title}-演示版.pptx`, "application/vnd.openxmlformats-officedocument.presentationml.presentation");
     } else {
       res.status(404).json({ error: "未知导出类型" });
@@ -4010,12 +4123,14 @@ function buildNotionChapterTitleIndex(pages) {
   return titleIndex;
 }
 
-function buildTitleOnlyChapterIndex() {
+function buildTitleOnlyChapterIndex(courseId = DEFAULT_COURSE_ID) {
   const titleIndex = new Map();
   const chapters = all(
     `SELECT id, title, notion_archived
      FROM chapters
-     WHERE notion_page_id IS NULL OR trim(notion_page_id) = ''`,
+     WHERE course_id = ?
+       AND (notion_page_id IS NULL OR trim(notion_page_id) = '')`,
+    [courseId],
   );
   for (const chapter of chapters) {
     const title = normalizeChapterTitleForMatch(chapter.title);
@@ -4026,11 +4141,13 @@ function buildTitleOnlyChapterIndex() {
   return titleIndex;
 }
 
-async function syncChaptersFromNotion() {
-  if (!notion || !config.notion.chapterDbId) {
-    throw new Error("NOTION_TOKEN 或 CHAPTER_DATABASE_ID 未配置");
+async function syncChaptersFromNotion(courseId = DEFAULT_COURSE_ID) {
+  const course = mustCourse(courseId);
+  const courseNotion = getCourseNotionConfig(course, config.notion);
+  if (!notion || !courseNotion.chapterDbId) {
+    throw new Error("NOTION_TOKEN 或当前课程的 CHAPTER_DATABASE_ID 未配置");
   }
-  const queriedPages = await queryChapterPages();
+  const queriedPages = await queryChapterPages(courseNotion);
   const pages = queriedPages.filter(
     (page) => !page.in_trash && !page.is_archived && !page.archived,
   );
@@ -4046,12 +4163,13 @@ async function syncChaptersFromNotion() {
   };
   const notionPageIds = new Set(pages.map((page) => page.id));
   const titleIndex = buildNotionChapterTitleIndex(pages);
-  const titleOnlyChapterIndex = buildTitleOnlyChapterIndex();
+  const titleOnlyChapterIndex = buildTitleOnlyChapterIndex(course.id);
   for (const page of pages) {
     const { action, titleBound } = upsertChapterFromNotionPage(
       page,
       titleIndex,
       titleOnlyChapterIndex,
+      course.id,
     );
     result[action] = (result[action] || 0) + 1;
     result.titleBound += titleBound || 0;
@@ -4059,7 +4177,9 @@ async function syncChaptersFromNotion() {
   const localNotionChapters = all(
     `SELECT id, notion_page_id, notion_archived
      FROM chapters
-     WHERE notion_page_id IS NOT NULL AND trim(notion_page_id) != ''`,
+     WHERE course_id = ?
+       AND notion_page_id IS NOT NULL AND trim(notion_page_id) != ''`,
+    [course.id],
   );
   for (const chapter of localNotionChapters) {
     if (notionPageIds.has(chapter.notion_page_id)) {
@@ -4080,7 +4200,9 @@ async function syncChaptersFromNotion() {
   const localTitleOnlyChapters = all(
     `SELECT id, title, notion_archived
      FROM chapters
-     WHERE notion_page_id IS NULL OR trim(notion_page_id) = ''`,
+     WHERE course_id = ?
+       AND (notion_page_id IS NULL OR trim(notion_page_id) = '')`,
+    [course.id],
   );
   for (const chapter of localTitleOnlyChapters) {
     const normalizedTitle = normalizeChapterTitleForMatch(chapter.title);
@@ -4118,7 +4240,12 @@ async function syncChaptersFromNotion() {
   return result;
 }
 
-function upsertChapterFromNotionPage(page, titleIndex, titleOnlyChapterIndex) {
+function upsertChapterFromNotionPage(
+  page,
+  titleIndex,
+  titleOnlyChapterIndex,
+  courseId = DEFAULT_COURSE_ID,
+) {
   const title = getTitle(page, "未命名章节").trim() || "未命名章节";
   const chapterNo = String(propValue(page, "章") || "").trim();
   const sectionNo = String(propValue(page, "节") || "").trim();
@@ -4163,9 +4290,9 @@ function upsertChapterFromNotionPage(page, titleIndex, titleOnlyChapterIndex) {
     };
   }
   const result = run(
-    `INSERT INTO chapters (title, chapter_no, section_no, notion_page_id, notion_url, status)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-    [title, chapterNo, sectionNo, page.id, page.url || null, status],
+    `INSERT INTO chapters (course_id, title, chapter_no, section_no, notion_page_id, notion_url, status)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [courseId, title, chapterNo, sectionNo, page.id, page.url || null, status],
   );
   return {
     action: "created",
@@ -4250,17 +4377,67 @@ function summarizeTeachingMarkdown(markdown) {
   return firstHeading?.slice(0, 160) || "Notion 章节页同步";
 }
 
-function listChaptersForUser(user) {
+function parseOptionalCourseId(rawValue) {
+  if (rawValue === undefined || rawValue === null || String(rawValue).trim() === "") {
+    return null;
+  }
+  const parsed = Number(rawValue);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    const error = new Error("课程 ID 参数无效");
+    error.statusCode = 400;
+    throw error;
+  }
+  return parsed;
+}
+
+function mustCourse(courseId) {
+  const course = getCourseById(db, courseId);
+  if (!course) {
+    const error = new Error("课程不存在");
+    error.statusCode = 404;
+    throw error;
+  }
+  return course;
+}
+
+function resolveCourseForChapter(chapter) {
+  const courseId = Number(chapter?.course_id || DEFAULT_COURSE_ID);
+  const course = getCourseById(db, courseId) || getCourseById(db, DEFAULT_COURSE_ID);
+  const courseProfile = parseCourseProfile(course);
+  const notionConfig = getCourseNotionConfig(course, config.notion);
+  return { course, courseProfile, notionConfig };
+}
+
+function grantCourseIdsToStudent(studentId, courseIds, grantedBy = null) {
+  const rawList = Array.isArray(courseIds) && courseIds.length
+    ? courseIds
+    : [DEFAULT_COURSE_ID];
+  const ids = [...new Set(rawList.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0))];
+  for (const id of ids.length ? ids : [DEFAULT_COURSE_ID]) {
+    if (!getCourseById(db, id)) continue;
+    run(
+      `INSERT OR IGNORE INTO course_student_access (course_id, student_id, granted_by)
+       VALUES (?, ?, ?)`,
+      [id, studentId, grantedBy || null],
+    );
+  }
+}
+
+function listChaptersForUser(user, courseId = null) {
   if (user?.role === "teacher") {
+    const whereClause = courseId ? "WHERE chapters.course_id = ?" : "";
+    const params = courseId ? [courseId] : [];
     return all(
       `SELECT chapters.*,
               (SELECT COUNT(*) FROM chapter_student_access
                WHERE chapter_student_access.chapter_id = chapters.id) AS student_access_count
        FROM chapters
+       ${whereClause}
        ORDER BY updated_at DESC, id DESC`,
+      params,
     );
   }
-  const { sql, params } = chapterVisibleSql(user);
+  const { sql, params } = chapterVisibleSql(user, courseId);
   return all(
     `SELECT chapters.* FROM chapters
      WHERE ${sql}
@@ -4269,14 +4446,30 @@ function listChaptersForUser(user) {
   );
 }
 
-function chapterVisibleSql(user) {
-  if (user?.role === "teacher") return { sql: "1=1", params: [] };
+function chapterVisibleSql(user, courseId = null) {
+  if (user?.role === "teacher") {
+    if (courseId) {
+      return { sql: "chapters.course_id = ?", params: [courseId] };
+    }
+    return { sql: "1=1", params: [] };
+  }
+  const clauses = [
+    "COALESCE(chapters.notion_archived, 0) = 0",
+    "EXISTS (SELECT 1 FROM courses c WHERE c.id = chapters.course_id AND c.is_active = 1)",
+    "EXISTS (SELECT 1 FROM course_student_access csa_course WHERE csa_course.course_id = chapters.course_id AND csa_course.student_id = ?)",
+    `(chapters.student_visible = 1 OR EXISTS (
+      SELECT 1 FROM chapter_student_access csa
+      WHERE csa.chapter_id = chapters.id AND csa.student_id = ?
+    ))`,
+  ];
+  const params = [user.id, user.id];
+  if (courseId) {
+    clauses.push("chapters.course_id = ?");
+    params.push(courseId);
+  }
   return {
-    sql: `(COALESCE(chapters.notion_archived, 0) = 0 AND
-           (chapters.student_visible = 1 OR EXISTS (
-            SELECT 1 FROM chapter_student_access csa
-            WHERE csa.chapter_id = chapters.id AND csa.student_id = ?)))`,
-    params: [user.id],
+    sql: `(${clauses.join(" AND ")})`,
+    params,
   };
 }
 
@@ -4284,6 +4477,10 @@ function canAccessChapter(user, chapter) {
   if (user?.role === "teacher") return true;
   if (!chapter) return false;
   if (Number(chapter.notion_archived) === 1) return false;
+  const courseId = Number(chapter.course_id || DEFAULT_COURSE_ID);
+  const course = getCourseById(db, courseId);
+  if (!course || Number(course.is_active) !== 1) return false;
+  if (!hasCourseAccess(db, courseId, user)) return false;
   if (Number(chapter.student_visible) === 1) return true;
   const grant = get(
     `SELECT 1 FROM chapter_student_access
@@ -4342,11 +4539,11 @@ function countNonEmptyLines(value) {
   return String(value || "").split(/\r?\n/).filter((line) => line.trim()).length;
 }
 
-function ensureLocalChapterFromNotionPage(page) {
-  return upsertChapterFromNotionPage(page).chapter;
+function ensureLocalChapterFromNotionPage(page, courseId = DEFAULT_COURSE_ID) {
+  return upsertChapterFromNotionPage(page, null, null, courseId).chapter;
 }
 
-async function chapterFromRawMaterialPage(page) {
+async function chapterFromRawMaterialPage(page, courseId = DEFAULT_COURSE_ID) {
   const chapterIds = relationValues(page, ["对应章节", "所属章节", "章节"]);
   const chapterPageId = chapterIds[0];
   if (!chapterPageId) throw new Error("原始资料未关联对应章节");
@@ -4355,11 +4552,12 @@ async function chapterFromRawMaterialPage(page) {
   ]);
   if (existing) return existing;
   const chapterPage = await requireNotion().pages.retrieve({ page_id: chapterPageId });
-  return ensureLocalChapterFromNotionPage(chapterPage);
+  return ensureLocalChapterFromNotionPage(chapterPage, courseId);
 }
 
 async function findFirstOriginalMaterialPageId(chapter) {
   if (!chapter?.notion_page_id || !notion) return null;
+  const { notionConfig: courseNotion } = resolveCourseForChapter(chapter);
   const notionChapter = await requireNotion().pages.retrieve({
     page_id: chapter.notion_page_id,
   });
@@ -4367,9 +4565,9 @@ async function findFirstOriginalMaterialPageId(chapter) {
     const page = await requireNotion().pages.retrieve({ page_id: pageId });
     if (propValue(page, "类型") === "原始课件") return page.id;
   }
-  if (!config.notion.rawMaterialsDbId) return null;
+  if (!courseNotion.rawMaterialsDbId) return null;
   const response = await requireNotion().databases.query({
-    database_id: config.notion.rawMaterialsDbId,
+    database_id: courseNotion.rawMaterialsDbId,
     filter: {
       property: "对应章节",
       relation: { contains: chapter.notion_page_id },
@@ -4475,6 +4673,9 @@ function reviewApplication(req, res, status) {
      WHERE id = ?`,
     [status, application.user_id],
   );
+  if (status === "approved") {
+    grantCourseIdsToStudent(application.user_id, req.body?.courseIds, req.user.id);
+  }
   res.json({
     ok: true,
     application: get(`SELECT * FROM student_applications WHERE id = ?`, [
@@ -4494,6 +4695,14 @@ function updateStudentAuthorization(req, res, status) {
     );
     if (status !== "approved") {
       run(`DELETE FROM sessions WHERE user_id = ?`, [student.id]);
+    } else {
+      const existingCourseCount = get(
+        `SELECT COUNT(*) AS count FROM course_student_access WHERE student_id = ?`,
+        [student.id],
+      )?.count || 0;
+      if (Array.isArray(req.body?.courseIds) || existingCourseCount === 0) {
+        grantCourseIdsToStudent(student.id, req.body?.courseIds, req.user.id);
+      }
     }
     res.json({
       ok: true,
@@ -4534,6 +4743,11 @@ function updateChapterStudentAccess(req, res, action) {
       if (student.authorization_status !== "approved") {
         throw new Error("该学生账号尚未获得授权，无法单独开放章节");
       }
+      run(
+        `INSERT OR IGNORE INTO course_student_access (course_id, student_id, granted_by)
+         VALUES (?, ?, ?)`,
+        [Number(chapter.course_id || DEFAULT_COURSE_ID), student.id, req.user.id],
+      );
       run(
         `INSERT OR IGNORE INTO chapter_student_access (chapter_id, student_id, granted_by)
          VALUES (?, ?, ?)`,
@@ -4645,7 +4859,10 @@ async function buildOutlineContext(chapter) {
   const oldOutlinePages = outlinePages.filter((page) =>
     /2017|2025|历史|旧/.test(`${page.title} ${page.version} ${page.status}`),
   );
+  const { course, courseProfile } = resolveCourseForChapter(chapter);
   return {
+    course: serializePublicCourse(course),
+    courseProfile,
     chapter,
     notionProperties: notionChapter?.properties || null,
     outlinePages,
@@ -4717,6 +4934,7 @@ async function readNotionFilesText(page, propNames, label = "文件") {
 }
 
 async function buildExamContext(chapter) {
+  const { course, courseProfile, notionConfig: courseNotion } = resolveCourseForChapter(chapter);
   const latestOutline = get(
     `SELECT * FROM outline_analyses WHERE chapter_id = ? ORDER BY id DESC LIMIT 1`,
     [chapter.id],
@@ -4740,12 +4958,12 @@ async function buildExamContext(chapter) {
       warnings.push(`读取章节关联真题失败：${error.message}`);
     }
     try {
-      examQuestionCandidates = await queryExamQuestionCandidates(150);
+      examQuestionCandidates = await queryExamQuestionCandidates(150, courseNotion);
     } catch (error) {
       warnings.push(`读取历年真题库候选题失败：${error.message}`);
     }
     try {
-      examSourcePages = await readExamSourcePages(notionChapter, chapter);
+      examSourcePages = await readExamSourcePages(notionChapter, chapter, courseNotion);
     } catch (error) {
       warnings.push(`读取真题原始资料失败：${error.message}`);
     }
@@ -4760,7 +4978,10 @@ async function buildExamContext(chapter) {
   };
   const relatedCandidates = addExamCandidateIds(relatedExamPages, "related");
   const notionCandidates = addExamCandidateIds(examQuestionCandidates, "notion");
-  const localExamQuestionCandidates = addExamCandidateIds(queryLocalExamQuestionCandidates(chapter.id), "local");
+  const localExamQuestionCandidates = addExamCandidateIds(
+    queryLocalExamQuestionCandidates(chapter.id, course.id),
+    "local",
+  );
   const scopedRelatedCandidates = rankExamCandidatesForChapter(
     relatedCandidates,
     chapter,
@@ -4800,6 +5021,8 @@ async function buildExamContext(chapter) {
     knowledgeTags: candidate.knowledgeTags || [],
   }));
   return {
+    course: serializePublicCourse(course),
+    courseProfile,
     chapter,
     outline: latestOutline,
     notionOutlineFields,
@@ -4848,16 +5071,17 @@ function examCandidateId(candidate, fallbackKind) {
   return "";
 }
 
-function queryLocalExamQuestionCandidates(chapterId) {
+function queryLocalExamQuestionCandidates(chapterId, courseId = DEFAULT_COURSE_ID) {
   return all(
     `SELECT q.*, c.title AS chapter_title
      FROM exam_questions q
-     LEFT JOIN chapters c ON c.id = q.chapter_id
+     JOIN chapters c ON c.id = q.chapter_id
      WHERE q.chapter_id != ?
+       AND c.course_id = ?
        AND COALESCE(q.is_archived, 0) = 0
      ORDER BY q.id DESC
      LIMIT ?`,
-    [chapterId, LOCAL_EXAM_CANDIDATE_QUERY_LIMIT],
+    [chapterId, courseId, LOCAL_EXAM_CANDIDATE_QUERY_LIMIT],
   ).map((question) => ({
     localQuestionId: question.id,
     pageId: question.notion_page_id || null,
@@ -4968,16 +5192,17 @@ async function readRelatedStructuredExamQuestions(pageIds) {
   return pages;
 }
 
-async function readExamSourcePages(notionChapter, chapter) {
+async function readExamSourcePages(notionChapter, chapter, courseNotion = null) {
+  const notionIds = courseNotion || resolveCourseForChapter(chapter).notionConfig;
   const pages = [];
   const relatedMaterialIds = propValue(notionChapter, "关联资料");
   for (const pageId of Array.isArray(relatedMaterialIds) ? relatedMaterialIds : []) {
     const page = await requireNotion().pages.retrieve({ page_id: pageId });
     pages.push(await sourcePageFromNotion(page));
   }
-  if (!config.notion.rawMaterialsDbId) return pages;
+  if (!notionIds.rawMaterialsDbId) return pages;
   const response = await requireNotion().databases.query({
-    database_id: config.notion.rawMaterialsDbId,
+    database_id: notionIds.rawMaterialsDbId,
     filter: {
       property: "对应章节",
       relation: { contains: chapter.notion_page_id },
@@ -5076,6 +5301,7 @@ function normalizeText(value) {
 }
 
 async function buildTeachingContext(chapter) {
+  const { course, courseProfile, notionConfig: courseNotion } = resolveCourseForChapter(chapter);
   const rawPages = all(`SELECT title, markdown FROM raw_pages WHERE chapter_id = ?`, [
     chapter.id,
   ]).map((page) => ({
@@ -5112,13 +5338,15 @@ async function buildTeachingContext(chapter) {
     });
     currentNotionMarkdown = await readPageMarkdown(chapter.notion_page_id).catch(() => "");
     outlineIds = relationValues(notionChapter, ["关联大纲"]);
-    originalMaterials = await readOriginalMaterialsForChapter(notionChapter, chapter);
+    originalMaterials = await readOriginalMaterialsForChapter(notionChapter, chapter, courseNotion);
   }
   const skeletonSource =
     originalMaterials.find((material) => material.markdown?.trim()) ||
     rawPages.find((page) => page.markdown?.trim()) ||
     null;
   return {
+    course: serializePublicCourse(course),
+    courseProfile,
     chapter,
     rawPages,
     outline,
@@ -5143,7 +5371,8 @@ function clipText(value, maxLength) {
   return `${text.slice(0, maxLength)}\n\n[内容过长，后续已由系统截断以避免生成超时]`;
 }
 
-async function readOriginalMaterialsForChapter(notionChapter, chapter) {
+async function readOriginalMaterialsForChapter(notionChapter, chapter, courseNotion = null) {
+  const notionIds = courseNotion || resolveCourseForChapter(chapter).notionConfig;
   const materialPages = [];
   const seen = new Set();
   for (const pageId of relationValues(notionChapter, ["关联资料"])) {
@@ -5152,9 +5381,9 @@ async function readOriginalMaterialsForChapter(notionChapter, chapter) {
     const page = await requireNotion().pages.retrieve({ page_id: pageId });
     if (propValue(page, "类型") === "原始课件") materialPages.push(page);
   }
-  if (config.notion.rawMaterialsDbId) {
+  if (notionIds.rawMaterialsDbId) {
     const response = await requireNotion().databases.query({
-      database_id: config.notion.rawMaterialsDbId,
+      database_id: notionIds.rawMaterialsDbId,
       filter: {
         property: "对应章节",
         relation: { contains: chapter.notion_page_id },

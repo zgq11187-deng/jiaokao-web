@@ -1,3 +1,5 @@
+import { buildCoursePresentation } from "./courses.js";
+
 const MAX_RICH_TEXT = 1900;
 
 export function stripMarkdownFences(value) {
@@ -442,7 +444,11 @@ function htmlStyles() {
   `;
 }
 
-export function htmlPage(title, markdown) {
+export function htmlPage(title, markdown, courseOptions = null) {
+  const presentation = buildCoursePresentation(
+    courseOptions?.course || courseOptions || null,
+    courseOptions?.courseProfile || null,
+  );
   const escapedTitle = escapeHtml(title || "教学页");
   const sections = buildTeachingHtmlSections(markdown);
   const nav = sections
@@ -468,7 +474,7 @@ export function htmlPage(title, markdown) {
 <body>
   <button class="nav-toggle" type="button" aria-expanded="true" aria-controls="course-nav">隐藏目录</button>
   <header class="hero">
-    <div class="eyebrow">计算机应用基础</div>
+    <div class="eyebrow">${escapeHtml(presentation.eyebrow)}</div>
     <h1>${escapedTitle}</h1>
     <p>面向课堂讲授、学生复习和课后自测的单章教学页面。</p>
   </header>
@@ -485,7 +491,7 @@ export function htmlPage(title, markdown) {
       ${body}
     </main>
   </div>
-  <footer>由计算机应用基础 · 教与学工作台生成</footer>
+  <footer>${escapeHtml(presentation.exportFooter)}</footer>
   <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
   <script>if (window.mermaid) mermaid.initialize({ startOnLoad: true, theme: "default" });</script>
   <script>

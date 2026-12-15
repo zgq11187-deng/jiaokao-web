@@ -1,5 +1,41 @@
+import { buildCoursePresentation } from "./courses.js";
+
+function resolvePromptCourse(context) {
+  const presentation = buildCoursePresentation(
+    context?.course || null,
+    context?.courseProfile || null,
+  );
+  const profile = presentation.profile;
+  const questionTypes =
+    Array.isArray(profile.questionTypes) && profile.questionTypes.length
+      ? profile.questionTypes
+      : ["单选题", "多选题", "判断题", "简答题", "操作题"];
+  const examSelectionFocus =
+    Array.isArray(profile.examSelectionFocus) && profile.examSelectionFocus.length
+      ? profile.examSelectionFocus
+      : ["指令与工作过程", "硬件", "存储器", "软件系统"];
+  const examSelectionExclusions =
+    Array.isArray(profile.examSelectionExclusions) &&
+    profile.examSelectionExclusions.length
+      ? profile.examSelectionExclusions
+      : [];
+  const teachingRequirements =
+    Array.isArray(profile.teachingRequirements) &&
+    profile.teachingRequirements.length
+      ? profile.teachingRequirements
+      : [];
+  return {
+    ...presentation,
+    questionTypes,
+    examSelectionFocus,
+    examSelectionExclusions,
+    teachingRequirements,
+  };
+}
+
 export function fillOutlinePrompt(context) {
-  return `你是专升本《计算机应用基础》课程大纲分析助手。请基于上下文完成 A：自动填充考点。
+  const course = resolvePromptCourse(context);
+  return `你是${course.fullLabel}课程大纲分析助手。请基于上下文完成 A：自动填充考点。
 
 要求：
 1. 优先读取上下文中的 newOutlinePages 和 oldOutlinePages 正文，对比新旧大纲，输出新大纲考点、旧大纲考点。
@@ -14,11 +50,12 @@ ${JSON.stringify(context, null, 2)}`;
 }
 
 export function importExamPrompt(context) {
-  return `你是专升本《计算机应用基础》真题入库助手。请基于章节范围，从历年真题文本中筛选本章节相关题目。
+  const course = resolvePromptCourse(context);
+  return `你是${course.fullLabel}真题入库助手。请基于章节范围，从历年真题文本中筛选本章节相关题目。
 
 要求：
 1. 只保留和当前章节标题、重点、难点、新大纲考点直接相关的题目。
-2. 按题型输出：单选题、多选题、判断题、简答题、操作题。
+2. 按题型输出：${course.questionTypes.join("、")}。
 3. 题干和选项必须完整，不要省略。
 4. 每题给出答案、解析、难度、年份、出处、知识点标签。
 5. 不操作 Notion，只返回符合 schema 的 JSON。
@@ -26,14 +63,19 @@ export function importExamPrompt(context) {
 7. 如果从 examQuestionCandidates 选择题目，请在 source 字段中保留原出处，并追加 "pageId:候选题pageId"，便于后端关联已有 Notion 真题页，避免重复创建。
 8. examSourcePages 是真题卷/题库资料正文；只有题干、选项、答案足够完整时才可从其中抽题。
 9. 如果没有任何题目命中，也必须返回 {"questions":[],"warnings":[...],"summary":"未命中原因..."}，不要长时间推理或等待更多输入。
-10. 不要输出与《计算机应用基础》无关的题目；宁可返回 0 题，也不要编造真题。
+10. 不要输出与${course.name}无关的题目；宁可返回 0 题，也不要编造真题。
 
 上下文：
 ${JSON.stringify(context, null, 2)}`;
 }
 
 export function importExamSelectionPrompt(context) {
-  return `你是专升本《计算机应用基础》真题选题助手。请基于章节范围，从 examQuestionCandidates 中选择最适合当前章节的已有真题。
+  const course = resolvePromptCourse(context);
+  const focusText = course.examSelectionFocus.join("、");
+  const exclusionText = course.examSelectionExclusions.length
+    ? course.examSelectionExclusions.join("；")
+    : "排除与当前章节考点无关的跨章题目";
+  return `你是${course.fullLabel}真题选题助手。请基于章节范围，从 examQuestionCandidates 中选择最适合当前章节的已有真题。
 
 要求：
 1. 只从 examQuestionCandidates 中选择题目，不得编造新题，不得从 examSourcePages 中抽取新题。
@@ -42,20 +84,24 @@ export function importExamSelectionPrompt(context) {
 4. 目标选择 20 个 candidateId；如果候选不足或质量不足，可以少于 20 个，但不要超过 20 个。
 5. 不强制题型比例，总数和考点覆盖优先；若某题型候选质量更高，可以多选该题型。
 6. 必须按 Notion AI 5 步选题法筛选：锚定考纲关键词、完整阅读候选题库、排除相邻章节、判定边界题、形成课堂讲评题组。
-7. 优先覆盖本节四条主线：指令与工作过程、硬件、存储器、软件系统。
-8. 先做排除：计算机发展史、第一台计算机、应用领域归计算机概述；进制转换、ASCII、位/字节换算归数据表示；Windows、Office、网络、安全类题归对应后续章节。
-9. 边界题宁缺毋滥：只考存储单位换算的题不选；考 ROM/RAM 断电特性、存储器分类、CPU/总线/Cache/系统软件/多媒体核心概念的题可选。
-10. summary 用一句话说明最终选题数量和覆盖主线，例如“共选 20 题，覆盖指令执行、硬件组成、存储器、软件系统”，不输出完整推理过程。
+7. 优先覆盖本课程/本节核心主线：${focusText}。
+8. 先做排除：${exclusionText}。
+9. 边界题宁缺毋滥：只选与当前章节考点、重点、难点直接相关的题目。
+10. summary 用一句话说明最终选题数量和覆盖主线，例如“共选 20 题，覆盖${focusText}”，不输出完整推理过程。
 
 上下文：
 ${JSON.stringify(context, null, 2)}`;
 }
 
 export function teachingPagePrompt(context) {
-  return `你是专升本《计算机应用基础》章节教学页生成助手。请完成 C：生成章节教学页。
+  const course = resolvePromptCourse(context);
+  const extraTeachingSection = course.teachingRequirements.length
+    ? `\n学科专项教学要求：\n${course.teachingRequirements.map((item, idx) => `${idx + 1}. ${item}`).join("\n")}\n`
+    : "";
+  return `你是${course.fullLabel}章节教学页生成助手。请完成 C：生成章节教学页。
 
 身份：
-你是“专升本《计算机应用基础》课程课件生成助手”。输出是可写入 Notion Presentation Mode 的章节教学页草稿，不是最终发布内容。
+你是“${course.fullLabel}课程课件生成助手”。输出是可写入 Notion Presentation Mode 的章节教学页草稿，不是最终发布内容。${extraTeachingSection}
 
 核心原则：
 1. 以 skeletonSource 的原始课件结构为骨架，做“增补”而不是“重构”。
@@ -93,7 +139,7 @@ export function teachingPagePrompt(context) {
 4. ### 🗺️ 本节知识结构：优先使用 Mermaid graph；如果无法画图，用清晰层级列表。
 5. ### ⭐ 本节重点 vs ⚠️ 难点对照：优先用 <columns> 双栏，每栏一个彩色 callout。
 6. 按原始课件小节顺序逐小节展开：原小节标题原样保留，每个主要小节至少包含讲稿口播、课堂提问或板书重点之一
-7. ### 🎯 历年真题演练：按单选题、多选题、判断题、简答题、操作题分组；必须用“历年真题演练开始”和“历年真题演练结束”包住本区域题目；如果 questions 为空，也保留两个边界并在中间写明“本节暂无已入库真题”，不要编造。
+7. ### 🎯 历年真题演练：按${course.questionTypes.join("、")}分组；必须用“历年真题演练开始”和“历年真题演练结束”包住本区域题目；如果 questions 为空，也保留两个边界并在中间写明“本节暂无已入库真题”，不要编造。
 8. ### 🆕 2026 新增题库：若上下文没有 2026 题库，只写“本节暂无可确认的 2026 新增题库”，不要编题。
 9. ### 📝 随堂练习（分层例题）：基础题 / 变式题 / 拓展题，含参考答案折叠。
 10. ### 📒 课堂小结：用红色或橙色 callout 总结口诀、易错红线。
@@ -178,7 +224,7 @@ A --> C["原始小节 2"]
 禁止：
 1. 不操作 Notion。
 2. 不声明内容已经最终发布。
-3. 不生成《计算机应用基础》边界外内容。
+3. 不生成${course.name}边界外内容。
 4. 不在没有来源时编造 2026 新题、真题年份或出处。
 
 上下文：
