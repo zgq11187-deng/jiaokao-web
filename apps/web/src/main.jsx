@@ -24,12 +24,22 @@ import {
 import "./styles.css";
 import ChapterImage from "./ChapterImage.jsx";
 import { parseChapterImage } from "./chapter-image-markdown.js";
+import CourseSwitcher from "./components/CourseSwitcher.jsx";
+import CourseManagerPanel from "./components/CourseManagerPanel.jsx";
+import PublicCourseSection from "./components/PublicCourseSection.jsx";
+import {
+  COURSE_STORAGE_KEY,
+  buildCourseQuery,
+  resolveInitialCourseId,
+} from "./course-selection.js";
 import featureMockExam from "./assets/trial-features/mock-exam.png";
 import featurePractice from "./assets/trial-features/practice.png";
 import featureResources from "./assets/trial-features/resources.png";
 import featureTeacherAuthorization from "./assets/trial-features/teacher-authorization.svg";
 import featureTeaching from "./assets/trial-features/teaching.png";
 import featureWrongQuestions from "./assets/trial-features/wrong-questions.png";
+import awardNationalSecond from "./assets/awards/national-second-prize-2026.jpg";
+import awardProvincialFirst from "./assets/awards/provincial-first-prize-2026.jpg";
 
 const API = "";
 const CODEX_AGENT_VISIBLE_STORAGE_KEY = "jiaokao.codexAgentVisible";
@@ -63,6 +73,11 @@ function App() {
   const [authMode, setAuthMode] = useState("login");
   const [authForm, setAuthForm] = useState(emptyAuthForm);
   const [authLoading, setAuthLoading] = useState(true);
+  const [courses, setCourses] = useState([]);
+  const [selectedCourseId, setSelectedCourseId] = useState(null);
+  const [coursesLoaded, setCoursesLoaded] = useState(false);
+  const [courseManagerOpen, setCourseManagerOpen] = useState(false);
+  const [courseAccess, setCourseAccess] = useState({ courseId: null, students: [] });
   const [chapters, setChapters] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
   const [detail, setDetail] = useState(null);
@@ -90,6 +105,13 @@ function App() {
   const selected = useMemo(
     () => chapters.find((chapter) => chapter.id === selectedId) || null,
     [chapters, selectedId],
+  );
+  const currentCourse = useMemo(
+    () =>
+      courses.find((course) => Number(course.id) === Number(selectedCourseId)) ||
+      courses[0] ||
+      null,
+    [courses, selectedCourseId],
   );
   const latestTeaching = detail?.teachingPages?.[0] || null;
   const isTeacher = user?.role === "teacher";
@@ -158,12 +180,16 @@ function App() {
 
   useEffect(() => {
     if (!user || routePath !== "/login") return;
+    const targetCourse = new URLSearchParams(routeSearch).get("course");
+    const targetQuery = targetCourse
+      ? `?course=${encodeURIComponent(targetCourse)}`
+      : "";
     if (user.role === "teacher") {
-      navigateTo("/teacher");
+      navigateTo(`/teacher${targetQuery}`);
     } else if (user.authorizationStatus === "approved") {
-      navigateTo("/student");
+      navigateTo(`/student${targetQuery}`);
     }
-  }, [user?.id, user?.role, user?.authorizationStatus, routePath]);
+  }, [user?.id, user?.role, user?.authorizationStatus, routePath, routeSearch]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -175,13 +201,33 @@ function App() {
   }, []);
 
   useEffect(() => {
-    if (isAuthorized) loadChapters();
+    if (isAuthorized) {
+      loadCourses();
+    } else {
+      setCourses([]);
+      setSelectedCourseId(null);
+      setCoursesLoaded(false);
+    }
     if (isTeacher) {
       loadApplications();
       loadStudents();
       loadTeachers();
     }
   }, [user?.id, user?.authorizationStatus]);
+
+  useEffect(() => {
+    if (!isAuthorized || !coursesLoaded) return;
+    if (!selectedCourseId) {
+      setChapters([]);
+      setSelectedId(null);
+      setDetail(null);
+      return;
+    }
+    try {
+      localStorage.setItem(COURSE_STORAGE_KEY, String(selectedCourseId));
+    } catch {}
+    loadChapters(selectedCourseId);
+  }, [isAuthorized, coursesLoaded, selectedCourseId]);
 
   useEffect(() => {
     if (!chapters.length || isTeacher) return;
@@ -282,6 +328,10 @@ function App() {
       setSelectedId(null);
       setDetail(null);
       setApplications([]);
+      setCourses([]);
+      setSelectedCourseId(null);
+      setCoursesLoaded(false);
+      setCourseAccess({ courseId: null, students: [] });
       setStudents([]);
       setTeachers([]);
       await loadMe();
@@ -289,10 +339,110 @@ function App() {
     });
   }
 
-  async function loadChapters() {
+  async function loadCourses(preferredCourseId = null) {
+    const data = await request("/api/courses");
+    const list = data.courses || [];
+    setCourses(list);
+    let stored = null;
+    try {
+      stored = localStorage.getItem(COURSE_STORAGE_KEY);
+    } catch {}
+    const nextCourseId = resolveInitialCourseId({
+      courses: list,
+      search: window.location.search || routeSearch,
+      storedCourseId: preferredCourseId || selectedCourseId || stored,
+    });
+    setSelectedCourseId(nextCourseId);
+    setCoursesLoaded(true);
+    return { courses: list, selectedCourseId: nextCourseId };
+  }
+
+  function handleSelectCourse(nextCourseId) {
+    const parsed = Number(nextCourseId);
+    if (!parsed || parsed === Number(selectedCourseId)) return;
     setError("");
     setSyncNotice("");
-    const data = await request("/api/chapters");
+    setSelectedId(null);
+    setDetail(null);
+    setChapterAccess({ chapterId: null, students: [] });
+    setChapterSearchIndex("");
+    setSelectedCourseId(parsed);
+    if (!isTeacher && routePath.startsWith("/chapters/")) {
+      navigateTo("/student");
+    }
+  }
+
+  function openCourseManagerPanel() {
+    setCourseManagerOpen(true);
+    window.requestAnimationFrame(() => {
+      document
+        .getElementById("course-manager-panel")
+        ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }
+
+  async function createCsharpPresetCourse() {
+    await withBusy("一键添加《C#程序设计》课程", async () => {
+      const data = await request("/api/teacher/courses", {
+        method: "POST",
+        body: JSON.stringify({ preset: "csharp" }),
+      });
+      await loadCourses(data.course.id);
+      setSyncNotice(`已创建并切换到 ${data.course.name}，可开始新建章节或配置 Notion 5 库 ID。`);
+    });
+  }
+
+  async function createCustomCourse(payload) {
+    await withBusy("新建课程", async () => {
+      const data = await request("/api/teacher/courses", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      await loadCourses(data.course.id);
+      setSyncNotice(`已创建并切换到 ${data.course.name}。`);
+    });
+  }
+
+  async function updateCourseConfig(courseId, payload) {
+    await withBusy("保存课程配置", async () => {
+      const data = await request(`/api/teacher/courses/${courseId}`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      await loadCourses(selectedCourseId);
+      setSyncNotice(`已保存 ${data.course.name} 配置。`);
+    });
+  }
+
+  async function loadCourseAccess(courseId) {
+    if (!courseId) {
+      setCourseAccess({ courseId: null, students: [] });
+      return;
+    }
+    const data = await request(`/api/teacher/courses/${courseId}/student-access`);
+    setCourseAccess({
+      courseId,
+      students: data.students || [],
+    });
+  }
+
+  async function setCourseStudentAccess(courseId, studentId, grant) {
+    await withBusy(grant ? "将学生加入课程" : "将学生移出课程", async () => {
+      const action = grant ? "grant" : "revoke";
+      await request(
+        `/api/teacher/courses/${courseId}/student-access/${studentId}/${action}`,
+        { method: "POST" },
+      );
+      await loadCourseAccess(courseId);
+      await loadCourses(selectedCourseId);
+    });
+  }
+
+  async function loadChapters(courseIdOverride = selectedCourseId) {
+    setError("");
+    setSyncNotice("");
+    const query = buildCourseQuery({ courseId: courseIdOverride });
+    const data = await request(`/api/chapters${query}`);
     const nextChapters = data.chapters || [];
     setChapters(nextChapters);
     if (data.syncWarning) {
@@ -322,9 +472,11 @@ function App() {
     await withBusy("同步 Notion 章节列表", async () => {
       const data = await request("/api/teacher/sync-chapters-from-notion", {
         method: "POST",
+        body: JSON.stringify({ courseId: selectedCourseId || 1 }),
       });
       setChapters(data.chapters || []);
       setShowArchivedChapters(false);
+      await loadCourses(selectedCourseId);
       const result = data.syncResult;
       if (result) {
         setSyncNotice(
@@ -423,9 +575,14 @@ function App() {
     await withBusy(action === "approve" ? "通过申请" : "拒绝申请", async () => {
       await request(`/api/teacher/applications/${id}/${action}`, {
         method: "POST",
+        body:
+          action === "approve" && selectedCourseId
+            ? JSON.stringify({ courseIds: [selectedCourseId] })
+            : undefined,
       });
       await loadApplications();
       await loadStudents();
+      if (selectedCourseId) await loadCourses(selectedCourseId);
     });
   }
 
@@ -433,10 +590,14 @@ function App() {
     await withBusy("添加学生账号", async () => {
       await request("/api/teacher/students", {
         method: "POST",
-        body: JSON.stringify(studentForm),
+        body: JSON.stringify({
+          ...studentForm,
+          ...(selectedCourseId ? { courseIds: [selectedCourseId] } : {}),
+        }),
       });
       await loadApplications();
       await loadStudents();
+      if (selectedCourseId) await loadCourses(selectedCourseId);
     });
   }
 
@@ -571,12 +732,18 @@ function App() {
     await withBusy("新建章节", async () => {
       const data = await request("/api/chapters", {
         method: "POST",
-        body: JSON.stringify({ title, chapterNo, sectionNo }),
+        body: JSON.stringify({
+          courseId: selectedCourseId || 1,
+          title,
+          chapterNo,
+          sectionNo,
+        }),
       });
       setTitle("");
       setChapterNo("");
       setSectionNo("");
-      await loadChapters();
+      await loadChapters(selectedCourseId);
+      await loadCourses(selectedCourseId);
       setSelectedId(data.chapter.id);
       if (data.warning) setSyncNotice(data.warning);
     });
@@ -638,12 +805,19 @@ function App() {
   }
 
   async function loadWrongQuestions(chapterId = selectedId) {
-    const query = chapterId ? `?chapterId=${chapterId}` : "";
+    const query = buildCourseQuery({
+      courseId: selectedCourseId,
+      chapterId,
+    });
     return request(`/api/student/wrong-questions${query}`);
   }
 
   async function loadMockQuestions(chapterId = selectedId) {
-    const query = chapterId ? `?chapterId=${chapterId}&limit=12` : "?limit=12";
+    const query = buildCourseQuery({
+      courseId: selectedCourseId,
+      chapterId,
+      limit: 12,
+    });
     return request(`/api/mock-exam/questions${query}`);
   }
 
@@ -656,8 +830,11 @@ function App() {
 
   async function scanNotionTriggers() {
     await withBusy("扫描 Notion 触发项", async () => {
-      await request("/api/notion-agent/scan-triggers", { method: "POST" });
-      await loadChapters();
+      await request("/api/notion-agent/scan-triggers", {
+        method: "POST",
+        body: JSON.stringify({ courseId: selectedCourseId || 1 }),
+      });
+      await loadChapters(selectedCourseId);
       if (selectedId) await loadDetail();
     });
   }
@@ -680,7 +857,7 @@ function App() {
   }
 
   function navigateTo(path) {
-    if (path === `${routePath}${routeSearch}` || path === routePath) return;
+    if (path === `${routePath}${routeSearch}`) return;
     window.history.pushState({}, "", path);
     setRoutePath(window.location.pathname || "/");
     setRouteSearch(window.location.search || "");
@@ -703,7 +880,13 @@ function App() {
   }
 
   if (routePath === "/trial") {
-    return <PublicTrialPage navigateTo={navigateTo} user={user} />;
+    return (
+      <PublicTrialPage
+        navigateTo={navigateTo}
+        user={user}
+        routeSearch={routeSearch}
+      />
+    );
   }
 
   if (!user) {
@@ -761,9 +944,18 @@ function App() {
           <Database size={28} />
           <div>
             <strong>教考智联</strong>
-            <span>专升本《计算机应用基础》AIGC工作台</span>
+            <span>{currentCourse?.subtitle || "计算机核心课程多课程 AIGC 工作台"}</span>
           </div>
         </div>
+
+        <CourseSwitcher
+          courses={courses}
+          selectedCourseId={selectedCourseId}
+          onSelectCourse={handleSelectCourse}
+          isTeacher={isTeacher}
+          onOpenManager={isTeacher ? openCourseManagerPanel : null}
+          disabled={Boolean(busy)}
+        />
 
         <section className="account-card">
           <div>
@@ -981,7 +1173,7 @@ function App() {
       <section className="workspace">
         <header className="topbar">
           <div>
-            <p>专升本《计算机应用基础》</p>
+            <p>{currentCourse?.name || "教考智联多课程工作台"}</p>
             <h1>{workspaceTitle}</h1>
           </div>
           {busy ? (
@@ -996,6 +1188,18 @@ function App() {
 
         {isTeacher ? (
           <TeacherWorkspace
+            courses={courses}
+            currentCourse={currentCourse}
+            selectedCourseId={selectedCourseId}
+            courseManagerOpen={courseManagerOpen}
+            setCourseManagerOpen={setCourseManagerOpen}
+            onSelectCourse={handleSelectCourse}
+            onCreateCsharpPreset={createCsharpPresetCourse}
+            onCreateCourse={createCustomCourse}
+            onUpdateCourse={updateCourseConfig}
+            courseAccess={courseAccess}
+            onLoadCourseAccess={loadCourseAccess}
+            onToggleCourseStudent={setCourseStudentAccess}
             selected={selected}
             selectedId={selectedId}
             detail={detail}
@@ -1234,6 +1438,22 @@ const trialCourseFeatures = [
 ];
 
 function PublicHome({ navigateTo, user }) {
+  const [previewAward, setPreviewAward] = useState(null);
+  const awardDialogRef = useRef(null);
+  const awardCertificates = [
+    {
+      title: "2026 年中国大学生计算机设计大赛（高职高专）二等奖",
+      meta: "国赛 · 2026 年 8 月 · 证书编号 2026-01962",
+      image: awardNationalSecond,
+      alt: "2026 年中国大学生计算机设计大赛（高职高专）二等奖获奖证书",
+    },
+    {
+      title: "2026 年中国大学生计算机设计大赛（高职高专）联合省赛一等奖",
+      meta: "联合省赛 · 2026 年 6 月 · 证书编号 2026-01962",
+      image: awardProvincialFirst,
+      alt: "2026 年中国大学生计算机设计大赛（高职高专）联合省赛一等奖获奖证书",
+    },
+  ];
   const highlights = [
     ["智能助教", "资料解析、考点提取、真题入库、教学页生成，减少重复整理资料的时间。", <Sparkles size={18} />],
     ["智能助学", "章节学习、刷题练习、模拟考试、错题本，帮助学生形成清晰备考路径。", <BookOpen size={18} />],
@@ -1242,11 +1462,18 @@ function PublicHome({ navigateTo, user }) {
   const studentLoop = ["进入章节", "阅读教学页", "完成练习", "参加模拟考试", "回看错题"];
   const teacherLoop = ["同步或新建章节", "上传课件 / PDF / 图片", "一键执行 A/B/C", "审核教学页与题库", "管理学生申请和章节权限", "导出 Markdown / HTML / PPT / 题库"];
   const metrics = [
-    ["6 章", "覆盖计算机基础、Windows、Office、网络与信息安全等核心内容"],
-    ["369 道", "累计沉淀历年真题"],
+    ["多课程底座", "首期覆盖《计算机应用基础》《C#程序设计》等计算机核心课程，支持按课程配置 Notion 库与提示词"],
+    ["369 道+", "累计沉淀历年真题与章节题库"],
     ["约 20 分钟", "一章资料整理从约 4 小时压缩到分钟级"],
-    ["一等奖", "桌面版已获多省联赛一等奖，证书待下发"],
+    ["国赛二等奖 / 省赛一等奖", "2026 年中国大学生计算机设计大赛（高职高专）正式获奖"],
   ];
+
+  useEffect(() => {
+    const dialog = awardDialogRef.current;
+    if (!dialog) return;
+    if (previewAward && !dialog.open) dialog.showModal();
+    if (!previewAward && dialog.open) dialog.close();
+  }, [previewAward]);
   const teacherEntryPath = user?.role === "teacher" ? "/teacher" : "/login?role=teacher";
   const studentEntryPath =
     user?.role === "student" && user?.authorizationStatus === "approved"
@@ -1262,6 +1489,7 @@ function PublicHome({ navigateTo, user }) {
         </button>
         <nav aria-label="主页导航">
           <a href="#case">案例简介</a>
+          <a href="#courses">开设课程</a>
           <a href="#workflow">AI 工作流</a>
           <a href="#loop">教学闭环</a>
           <a href="#impact">应用成效</a>
@@ -1276,11 +1504,10 @@ function PublicHome({ navigateTo, user }) {
 
       <section className="public-hero" id="case">
         <div className="public-hero-copy">
-          <span className="public-eyebrow">第三十届辽宁省教育教学信息化交流活动 · 人工智能+教育案例</span>
           <h1>教考智联</h1>
-          <h2>专升本《计算机应用基础》AI 教与学工作台</h2>
+          <h2>计算机核心课程多课程 AI 教与学工作台</h2>
           <p>
-            把原始资料、考试大纲、历年真题、章节教学页和学生练习连接成一条可审核、可发布、可追踪的教学闭环。
+            把多门课程的原始资料、考试大纲、历年真题、章节教学页和学生练习连接成一条可审核、可发布、可追踪的教学闭环。
           </p>
           <div className="public-hero-actions" id="entry">
             <button className="primary" onClick={() => navigateTo("/trial")}>
@@ -1313,6 +1540,8 @@ function PublicHome({ navigateTo, user }) {
           <p className="audit-note">所有 AI 输出进入待审核状态，由教师确认后再发布给学生。</p>
         </section>
       </section>
+
+      <PublicCourseSection navigateTo={navigateTo} user={user} />
 
       <section className="public-section">
         <div className="public-section-title">
@@ -1384,16 +1613,51 @@ function PublicHome({ navigateTo, user }) {
             </article>
           ))}
         </div>
-        <p className="public-footnote">
-          前期竞赛成果按当前可核验状态展示；证书下发后，可更新为正式获奖证明模块。
-        </p>
+        <div className="public-awards-grid" aria-label="正式获奖证书">
+          {awardCertificates.map((award) => (
+            <figure key={award.title} className="public-award-card">
+              <button
+                type="button"
+                className="public-award-trigger"
+                onClick={() => setPreviewAward(award)}
+                title="点击放大查看证书原图"
+              >
+                <img src={award.image} alt={award.alt} loading="lazy" />
+              </button>
+              <figcaption>
+                <strong>{award.title}</strong>
+                <span>{award.meta}</span>
+              </figcaption>
+            </figure>
+          ))}
+        </div>
+        <dialog
+          ref={awardDialogRef}
+          className="chapter-image-dialog"
+          onClose={() => setPreviewAward(null)}
+          onClick={(event) => {
+            if (event.target === awardDialogRef.current) setPreviewAward(null);
+          }}
+        >
+          {previewAward ? (
+            <>
+              <div className="chapter-image-toolbar">
+                <strong>{previewAward.title}</strong>
+                <button type="button" onClick={() => setPreviewAward(null)}>
+                  关闭
+                </button>
+              </div>
+              <img src={previewAward.image} alt={previewAward.alt} />
+            </>
+          ) : null}
+        </dialog>
       </section>
 
       <footer className="public-footer">
         <div>
           <strong>可信说明</strong>
           <p>
-            本平台聚焦专升本《计算机应用基础》。正式课程内容需登录并通过授权；公开试用页仅用于体验学习方式；AI 生成内容发布前需教师审核。
+            本平台聚焦计算机类核心课程（首期覆盖《计算机应用基础》与《C#程序设计》）。正式课程内容需登录并按课程授权访问；公开试用页仅用于体验学习方式；AI 生成内容发布前需教师审核。
           </p>
         </div>
         <div className="public-footer-actions">
@@ -1406,14 +1670,16 @@ function PublicHome({ navigateTo, user }) {
   );
 }
 
-function PublicTrialPage({ navigateTo, user }) {
+function PublicTrialPage({ navigateTo, user, routeSearch = "" }) {
   const [trialData, setTrialData] = useState(null);
   const [trialLoading, setTrialLoading] = useState(true);
   const [trialError, setTrialError] = useState("");
   const [answers, setAnswers] = useState({});
   const [revealed, setRevealed] = useState({});
+  const trialCourseId = new URLSearchParams(routeSearch || "").get("courseId") || "";
   const workspacePath = user?.role === "teacher" ? "/teacher" : "/student";
-  const chapterTitle = trialData?.chapter?.title || "第 1 章第 1 节-计算机概述";
+  const courseName = trialData?.course?.name || "《计算机应用基础》";
+  const chapterTitle = trialData?.chapter?.title || "公开试用章节";
   const teachingMarkdown = trialData?.teachingPage?.markdown || "";
   const questions = trialData?.questions || [];
 
@@ -1424,7 +1690,8 @@ function PublicTrialPage({ navigateTo, user }) {
       setTrialLoading(true);
       setTrialError("");
       try {
-        const response = await fetch(`${API}/api/public/trial-chapter`);
+        const query = trialCourseId ? `?courseId=${encodeURIComponent(trialCourseId)}` : "";
+        const response = await fetch(`${API}/api/public/trial-chapter${query}`);
         const data = await response.json().catch(() => ({}));
         if (!response.ok || data.ok === false) {
           throw new Error(data.error || `公开试用课加载失败：${response.status}`);
@@ -1441,7 +1708,7 @@ function PublicTrialPage({ navigateTo, user }) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [trialCourseId]);
 
   function updateTrialAnswer(question, key) {
     setAnswers((current) => ({
@@ -1478,7 +1745,7 @@ function PublicTrialPage({ navigateTo, user }) {
 
       <section className="trial-layout">
         <aside className="trial-sidebar">
-          <span>公开试用课 · 无需登录</span>
+          <span>公开试用课 · {courseName}</span>
           <h1>{chapterTitle}</h1>
           <p>本页公开展示学生端真实章节的完整教学页和练习题。答题结果只保存在当前浏览器页面，不记录个人数据。</p>
           <button className="primary" onClick={() => navigateTo("/login?role=student")}>体验后申请正式课程</button>
@@ -1634,7 +1901,7 @@ function AuthScreen({
           <Database size={30} />
           <div>
             <strong>教考智联</strong>
-            <span>专升本《计算机应用基础》AIGC工作台</span>
+            <span>计算机核心课程多课程 AIGC 工作台</span>
           </div>
         </div>
         <h1>{isSetup ? "初始化老师账号" : isRegister ? "申请访问" : loginTitle}</h1>
@@ -1673,7 +1940,7 @@ function AuthScreen({
             <input
               value={form.classNote}
               onChange={(event) => setForm({ ...form, classNote: event.target.value })}
-              placeholder="班级/身份说明，例如：2026 专升本备考班"
+              placeholder="班级/身份说明，例如：2026 专升本班 / C# 课程班"
             />
           ) : null}
           <button className="primary" disabled={Boolean(busy)}>
@@ -1744,6 +2011,18 @@ function StudentNavigation({ routePath, selectedId, navigateTo }) {
 
 function TeacherWorkspace(props) {
   const {
+    courses,
+    currentCourse,
+    selectedCourseId,
+    courseManagerOpen,
+    setCourseManagerOpen,
+    onSelectCourse,
+    onCreateCsharpPreset,
+    onCreateCourse,
+    onUpdateCourse,
+    courseAccess,
+    onLoadCourseAccess,
+    onToggleCourseStudent,
     selected,
     detail,
     latestTeaching,
@@ -2020,6 +2299,21 @@ function TeacherWorkspace(props) {
         </form>
       </section>
 
+      <CourseManagerPanel
+        courses={courses}
+        selectedCourseId={selectedCourseId}
+        open={courseManagerOpen}
+        onToggleOpen={() => setCourseManagerOpen((open) => !open)}
+        busy={busy}
+        onSelectCourse={onSelectCourse}
+        onCreateCsharpPreset={onCreateCsharpPreset}
+        onCreateCourse={onCreateCourse}
+        onUpdateCourse={onUpdateCourse}
+        courseAccess={courseAccess}
+        onLoadCourseAccess={onLoadCourseAccess}
+        onToggleCourseStudent={onToggleCourseStudent}
+      />
+
       <section className="panel auth-review">
         <div className="panel-title">
           <Users size={16} />
@@ -2143,6 +2437,9 @@ function TeacherWorkspace(props) {
             <Plus size={16} /> 添加学生账号
           </button>
         </form>
+        <p className="muted">
+          提示：预录入或审批通过的学生将默认加入当前课程（{currentCourse?.name || "《计算机应用基础》"}），也可在上方“课程管理 → 选课学生”随时调整跨课权限。
+        </p>
         <div className="application-list">
           {applications.length ? (
             (studentAuthOpen ? applications : applications.slice(0, 1)).map((item) => (
